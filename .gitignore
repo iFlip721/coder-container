@@ -6,6 +6,7 @@
 # OS and editor files
 .DS_Store
 ._*
+cl*
 Thumbs.db
 desktop.ini
 .vscode/
