@@ -1,0 +1,14 @@
+# Local settings and secrets; .env.example is the template.
+.env
+.env.*
+!.env.example
+
+# OS and editor files
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~

@@ -1,0 +1,1784 @@
+#!/usr/bin/env bash
+# coder - the Linux host side. One container per project folder, reached over
+# SSH. Invoked as `coder`, `killcoder` or `nukecoder`: install-linux.sh links
+# all three names to this one file, and the name decides which command runs.
+#
+# Every container runs the prebuilt image CODER_IMAGE:CODER_IMAGE_TAG (default
+# docker.io/iflip721/coder:latest), which the image workflow in the coder
+# repository publishes. Nothing is built here: `coder pull` fetches a newer
+# image, and a container moves onto it when it is recreated.
+#
+# The TWIN of macos/bin/coder, and like it a port of
+# windows/posh-codeWrapper/posh-codeWrapper.psm1: Docker Engine, bash and
+# openssh-client, no PowerShell. Every function body is the macOS one unless a
+# Linux fact says otherwise, and where it does the comment says which fact - so
+# `diff macos/bin/coder linux/bin/coder` is the list of what Linux changes, and
+# a fix to one twin is a fix to look for in the other.
+#
+# `env bash` rather than /bin/bash, which NixOS does not have. Kept free of
+# bash-4 constructs anyway, as the macOS twin is: nothing here needs them.
+#
+# The lists in the next section are shared with the psm1 and the macOS twin by
+# CONTRACT, not by code - two implementations cannot share one variable. Change
+# all three hosts together.
+#
+# Output convention, mapped from the module: Write-Host (coloured progress, not
+# data) goes to STDERR here; what PowerShell would emit as objects (status,
+# list, --passthru) goes to STDOUT. That keeps `coder list | grep` clean and
+# keeps progress out of $(...) captures inside this file.
+set -euo pipefail
+
+CODER_VERSION='0.4.0'
+PROG="$(basename "$0")"
+
+# ------------------------------------------------------------- the contract --
+# posh-codeWrapper.psm1: $script:ImageRepoDefault, $script:ImageTagDefault,
+# $script:PortBase, $script:PortSpan, $script:VisionPortBase,
+# $script:VisionPortSpan, $script:HarnessPortBase, $script:HarnessPortSpan. The
+# SSH, Vision and Harness ranges are disjoint and take the same offset from the
+# key hash. IMAGE is set by resolve_image once the .env is read.
+IMAGE_REPO_DEFAULT='docker.io/iflip721/coder'
+IMAGE_TAG_DEFAULT='latest'
+IMAGE=''
+PORT_BASE=22000
+PORT_SPAN=2000
+VISION_PORT_BASE=24000
+VISION_PORT_SPAN=2000
+HARNESS_PORT_BASE=26000
+HARNESS_PORT_SPAN=2000
+
+# posh-codeWrapper.psm1: $script:PassThroughVars. Every variable a container may
+# be created with; the reasoning for each name lives beside the psm1's copy.
+# Anything added here also goes into CODER_SESSION_VARS in the image's
+# entrypoint (CODER_LLM_KEYS excepted), or a login shell never sees it.
+PASS_THROUGH_VARS=(
+    CODER_POSH_THEME
+    CODER_LLM_NAMES CODER_LLM_URLS CODER_LLM_KEYS CODER_LLM_MODEL
+    HTTP_PROXY HTTPS_PROXY NO_PROXY NODE_EXTRA_CA_CERTS
+    GIT_PERSONAL_ACCESS_TOKEN
+    COPILOT_GITHUB_TOKEN COPILOT_MODEL
+    GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL
+    VISION_DEMO_WORKSPACE
+)
+
+# posh-codeWrapper.psm1: $script:SecretVarPattern. Matched against the NAME;
+# values behind these are never echoed, not even in a diagnostic.
+SECRET_VAR_RE='(_KEYS?|_SECRET|_TOKEN|_PASSWORD)$'
+
+# posh-codeWrapper.psm1: $script:SharedVolumes, as name:path - which is exactly
+# `docker run --volume` syntax. docker-compose.yml declares the same five.
+SHARED_VOLUMES=(
+    'coder-config:/home/coder/.config'
+    'coder-secrets:/home/coder/.local/share'
+    'coder-npm:/home/coder/.npm'
+    'coder-nuget:/home/coder/.nuget'
+    'coder-sshkeys:/etc/ssh/keys'
+)
+
+# posh-codeWrapper.psm1: $script:AgentMounts, as <folder under AGENT_HOME>:<level>:path.
+# Each agent CLI keeps its own config dir on the host. The level is the lowest
+# agent harness level (the image's coder.harness label) that mounts the entry.
+AGENT_MOUNTS=(
+    'cdx:1:/home/coder/.codex'
+    'agents:1:/home/coder/.agents'
+    'cop:2:/home/coder/.copilot'
+    'agy:3:/home/coder/.gemini'
+    'cld:4:/home/coder/.claude'
+)
+
+# posh-codeWrapper.psm1: Get-CoderAgentMount. The entries a harness level mounts.
+agent_mounts_at() { # level
+    local m rest
+    for m in "${AGENT_MOUNTS[@]}"; do
+        rest="${m#*:}"
+        if [ "${rest%%:*}" -le "$1" ]; then printf '%s\n' "$m"; fi
+    done
+}
+
+# posh-codeWrapper.psm1: $script:VisionMount, in the AGENT_MOUNTS spelling. Not
+# an AGENT_MOUNTS entry, which carries a harness level; every container
+# gets this one, at <folder>/<container name> on the host. docker-compose.yml
+# mounts <folder>/<its container name>.
+VISION_MOUNT='vision:/data/vision'
+
+# posh-codeWrapper.psm1: Invoke-Coder's ValidateSet. '' is the bare `coder`.
+COMMANDS=('' ssh start up stop restart pull update status list exec pwsh
+          logs forward url vision doctor clean)
+
+# ---------------------------------------------------------------- paths --
+# posh-codeWrapper.psm1: $script:StateDir, which is %LOCALAPPDATA%\Coder there.
+#
+# The XDG location, which is simply the Linux convention. assert_ssh still
+# refuses one with whitespace in it, for the ssh fact the macOS twin explains:
+# UserKnownHostsFile splits on whitespace, so such a path becomes two files.
+STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/coder"
+STATE_FILE="$STATE_DIR/state.tsv"
+KNOWN_HOSTS="$STATE_DIR/known_hosts"
+AUTHWATCH_LOG="$STATE_DIR/authwatch.log"
+SSH_KEY="$HOME/.ssh/id_coder"
+AGENT_HOME="$HOME/.coder"
+
+# posh-codeWrapper.psm1: $script:InstallMarker. Written by install-linux.sh;
+# the only thing that tells an installed copy from a checkout.
+INSTALL_MARKER='.coder-install.json'
+
+# Where this file really is, through the ~/.local/bin symlink install-linux.sh
+# made. The macOS twin's readlink loop, kept although GNU readlink -f exists,
+# so the two stay one function and the check script can run this on a Mac.
+# BASH_SOURCE rather than $0 so that a test which sources this file gets the
+# file's directory, not its own.
+coder_self_dir() {
+    local p="${BASH_SOURCE[0]}" d
+    while [ -L "$p" ]; do
+        d="$(cd -P "$(dirname "$p")" && pwd)"
+        p="$(readlink "$p")"
+        case "$p" in /*) ;; *) p="$d/$p" ;; esac
+    done
+    cd -P "$(dirname "$p")" && pwd
+}
+SELF_DIR="$(coder_self_dir)"
+
+# ------------------------------------------------------------------ output --
+C_reset=$'\033[0m'
+C_default=''
+C_red=$'\033[31m'
+C_green=$'\033[32m'
+C_darkyellow=$'\033[33m'
+C_darkcyan=$'\033[36m'
+C_gray=$'\033[37m'
+C_darkgray=$'\033[90m'
+C_yellow=$'\033[93m'
+C_magenta=$'\033[95m'
+C_cyan=$'\033[96m'
+C_onred=$'\033[41;30m'
+
+# Colour only a terminal, and never someone who set NO_COLOR.
+_paint() { # fd colour text
+    local v="C_$2"
+    if [ -t "$1" ] && [ -z "${NO_COLOR:-}" ]; then
+        printf '%s%s%s' "${!v}" "$3" "$C_reset"
+    else
+        printf '%s' "$3"
+    fi
+}
+note() { local c="$1"; shift; _paint 2 "$c" "$*" >&2; printf '\n' >&2; }
+warn() { _paint 2 yellow "WARNING: $*" >&2; printf '\n' >&2; }
+die()  { _paint 2 red "$PROG: $*" >&2; printf '\n' >&2; exit 1; }
+
+# ------------------------------------------------------------- utilities --
+# Value of NAME in a block of NAME=value lines; exit 1 when absent. Absent and
+# empty are different answers, and several callers depend on the difference.
+kv_get() { # NAME TEXT
+    local line
+    while IFS= read -r line; do
+        case "$line" in "$1="*) printf '%s' "${line#*=}"; return 0 ;; esac
+    done <<< "$2"
+    return 1
+}
+
+# Lowercases and drops every dash, so `--isolate-node-modules` and PowerShell's
+# `-IsolateNodeModules` are one option. The Windows spellings in the README keep
+# working here, and so do the conventional ones.
+norm_opt() { printf '%s' "$1" | LC_ALL=C tr -d '-' | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
+
+ensure_state_dir() {
+    if [ ! -d "$STATE_DIR" ]; then mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"; fi
+}
+
+is_command() { # name
+    local c
+    for c in "${COMMANDS[@]}"; do
+        if [ "$c" = "$1" ]; then return 0; fi
+    done
+    return 1
+}
+
+# ------------------------------------------------------------------- tools --
+# posh-codeWrapper.psm1: Resolve-CoderBinary, Get-CoderSshCandidate and
+# Assert-CoderSsh. All of that exists because group policy blocks System32's
+# ssh.exe on managed Windows machines. On Linux it is a PATH lookup, but unlike
+# a Mac the client is a package a minimal install can lack, so the message
+# names it. No `ssh-keygen -A` probe: that generates host keys under /etc/ssh.
+assert_ssh() {
+    command -v ssh >/dev/null 2>&1 || die 'ssh is not on PATH - install openssh-client (openssh-clients on Fedora). The Power Platform sign-in flow depends on ssh -L port forwarding.'
+    command -v ssh-keygen >/dev/null 2>&1 || die 'ssh-keygen is not on PATH - install openssh-client (openssh-clients on Fedora).'
+    case "$KNOWN_HOSTS" in
+        *[[:space:]]*) die "the state folder '$STATE_DIR' contains whitespace, which ssh's UserKnownHostsFile cannot take. Point XDG_CONFIG_HOME somewhere without a space." ;;
+    esac
+}
+
+# posh-codeWrapper.psm1: Assert-CoderDocker. The two ways Linux fails that
+# Docker Desktop does not: the daemon is a system service that may simply be
+# stopped, and the socket is root:docker 0660, so a user outside the docker
+# group gets "permission denied" from a daemon that is running fine. docker's
+# own text is kept, because it says which of the two it is.
+assert_docker() {
+    local out
+    command -v docker >/dev/null 2>&1 ||
+        die 'docker is not on PATH. Install Docker Engine: https://docs.docker.com/engine/install/'
+    out="$(docker version --format '{{.Server.Version}}' 2>&1 >/dev/null)" && return 0
+    case "$out" in
+        *[Pp]ermission\ denied*)
+            die "Cannot reach the Docker daemon: permission denied on its socket. Add yourself to the docker group, then log out and back in:
+    sudo usermod -aG docker \"\$USER\"" ;;
+        *)
+            die "Cannot reach the Docker daemon. Is it running?
+    sudo systemctl start docker" ;;
+    esac
+}
+
+# Which engine is behind the CLI, because the image's fixed uid lines up with
+# the host user on only one of them. Native rootful Docker Engine hands a bind
+# mount's numeric owners through unchanged, so the container user (uid 1001 in
+# the published image) owns the project only when the host user is uid 1001
+# too. Docker Desktop for Linux maps the host user to container ROOT and every
+# other container uid into /etc/subuid (docs.docker.com, Docker Desktop for
+# Linux FAQ), and rootless Docker does the same with its own subuid range.
+# Neither has been measured with this tool.
+engine_kind() {
+    local info
+    info="$(docker info --format '{{.OperatingSystem}}|{{range .SecurityOptions}}{{.}} {{end}}' 2>/dev/null)" ||
+        { printf 'unknown\n'; return 0; }
+    engine_kind_of "$info"
+}
+
+engine_kind_of() { # "OperatingSystem|SecurityOptions"
+    case "$1" in
+        *'Docker Desktop'*) printf 'desktop\n' ;;
+        *rootless*)         printf 'rootless\n' ;;
+        ?*'|'*)             printf 'engine\n' ;;
+        *)                  printf 'unknown\n' ;;
+    esac
+}
+
+# posh-codeWrapper.psm1 has no counterpart: Docker Desktop makes ownership a
+# non-question on Windows and macOS. Called only before a container is
+# CREATED, after ensure_image. The published image's uid is fixed, so on native
+# Docker Engine a host user with another uid gets a project the container
+# cannot write; the fix is an ACL on the host, which leaves the user's own
+# ownership and modes alone.
+check_image_uid() {
+    local have kind
+    have="$(docker image inspect --format '{{index .Config.Labels "coder.uid"}}' "$IMAGE" 2>/dev/null)" || return 0
+    kind="$(engine_kind)"
+    [ "$kind" = engine ] || return 0
+    case "$have" in ''|*[!0-9]*) have=1001 ;; esac
+    if [ "$have" != "$(id -u)" ]; then
+        warn "$IMAGE runs as uid $have, and you are uid $(id -u)"
+        note yellow '  The container will start, and the agent will not be able to write to your project until uid '"$have"' may.'
+        note darkgray "  Grant it once, from the project folder (setfacl is the acl package):"
+        note darkgray "    setfacl -R -m u:$have:rwX -m d:u:$have:rwX ."
+    fi
+}
+
+# posh-codeWrapper.psm1: Assert-CoderImage. Called only before a container is
+# CREATED: an image already on the machine is used as it is - `coder pull`
+# is the update - and a missing one is pulled.
+ensure_image() {
+    docker image inspect "$IMAGE" >/dev/null 2>&1 && return 0
+    note cyan "Pulling $IMAGE (first use) ..."
+    pull_image
+}
+
+# docker pull, with the one failure worth explaining: a private repository
+# answers an anonymous pull with "not found" or "denied".
+pull_image() {
+    local registry=docker.io first="${IMAGE%%/*}"
+    case "$IMAGE" in
+        */*) case "$first" in *.*|*:*|localhost) registry="$first" ;; esac ;;
+    esac
+    docker pull "$IMAGE" || die "docker pull $IMAGE failed. If the repository is private, sign in first: docker login $registry"
+}
+
+# SELinux labels a bind mount's files with the HOST's context, which a
+# container's svirt label may not read, on Fedora and RHEL with the policy
+# enforcing. `:z` would make them readable by RELABELLING the project folder
+# on the host, recursively - intrusive for a folder the user owns and edits
+# from other tools. label=disable instead exempts this one container from
+# SELinux separation, which is what a single-user dev container needs.
+# NOT MEASURED on an enforcing host yet; the reasoning is Docker's documented
+# behaviour. The path is a variable so the check script can drive both states.
+SELINUX_ENFORCE="${CODER_SELINUX_ENFORCE_FILE:-/sys/fs/selinux/enforce}"
+selinux_enforcing() {
+    [ -r "$SELINUX_ENFORCE" ] || return 1
+    [ "$(cat "$SELINUX_ENFORCE" 2>/dev/null)" = 1 ]
+}
+
+# ------------------------------------------------------------------- state --
+# posh-codeWrapper.psm1: Get-CoderState and Save-CoderState, which keep JSON.
+# bash has no JSON parser and this file is never shared with a Windows
+# machine, so it is one tab-separated line per project instead:
+#   hash  port  name  mount  path  updated  visionPort  harnessPort
+# visionPort comes last so that a six-field line written before it existed
+# still parses, with an empty field 7. Written through a temp file and mv, so
+# an interrupted write never leaves half a file behind.
+state_get() { # hash -> the record line; 1 when absent
+    [ -f "$STATE_FILE" ] || return 1
+    awk -F '\t' -v h="$1" '$1 == h { print; found = 1; exit } END { exit !found }' "$STATE_FILE"
+}
+
+state_ports() { # [field: 2 for ssh, 7 for vision, 8 for harness]
+    if [ -f "$STATE_FILE" ]; then cut -f"${1:-2}" "$STATE_FILE"; fi
+}
+
+state_put() { # hash port name mount path [vision-port] [harness-port]
+    case "$5" in *$'\t'*|*$'\n'*) die "a project path containing a tab or newline is not supported: $5" ;; esac
+    ensure_state_dir
+    local tmp="$STATE_FILE.tmp.$$"
+    {
+        if [ -f "$STATE_FILE" ]; then awk -F '\t' -v h="$1" '$1 != h' "$STATE_FILE"; fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${6:-}" "${7:-}"
+    } > "$tmp"
+    mv -f "$tmp" "$STATE_FILE"
+}
+
+state_remove() { # hash
+    [ -f "$STATE_FILE" ] || return 0
+    local tmp="$STATE_FILE.tmp.$$"
+    awk -F '\t' -v h="$1" '$1 != h' "$STATE_FILE" > "$tmp"
+    mv -f "$tmp" "$STATE_FILE"
+}
+
+# ----------------------------------------------------------- configuration --
+# posh-codeWrapper.psm1: ConvertFrom-CoderDotEnv. The same rules, and the same
+# two documented divergences from docker-compose - no ${VAR} interpolation and
+# no multi-line values - for the same reason: nothing in .env.example uses
+# either, and a half-implemented expansion is worse than an absent one.
+#
+# Prints NAME=value, one per name, last assignment winning. awk rather than a
+# read loop because the whole thing is string handling, and awk is the tool
+# that does that without a subshell per line.
+dotenv_parse() { # FILE
+    awk '
+        function trim(s) { sub(/^[ \t\r\n]+/, "", s); sub(/[ \t\r\n]+$/, "", s); return s }
+        {
+            t = trim($0)
+            if (t == "" || substr(t, 1, 1) == "#") next
+            if (t ~ /^export[ \t]+/) { sub(/^export[ \t]+/, "", t); t = trim(t) }
+            # index 1 means a line starting with "=", which names nothing.
+            eq = index(t, "=")
+            if (eq < 2) next
+            name = trim(substr(t, 1, eq - 1))
+            if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) next
+            val = trim(substr(t, eq + 1))
+            first = substr(val, 1, 1); last = substr(val, length(val), 1)
+            if (length(val) >= 2 && ((first == "\"" && last == "\"") || (first == "'\''" && last == "'\''"))) {
+                val = substr(val, 2, length(val) - 2)
+            } else {
+                # An unquoted " #" opens a comment, as in compose.
+                h = index(val, " #")
+                if (h > 0) { val = substr(val, 1, h - 1); sub(/[ \t]+$/, "", val) }
+            }
+            if (!(name in seen)) { order[++n] = name; seen[name] = 1 }
+            value[name] = val
+        }
+        END { for (i = 1; i <= n; i++) print order[i] "=" value[order[i]] }
+    ' "$1"
+}
+
+# posh-codeWrapper.psm1: Get-CoderDotEnvPath. CODER_ENV_FILE outright; else a
+# coder-container checkout keeps its .env at its root (two folders above this
+# file, beside .env.example); else - an INSTALLED copy, or anything else - the
+# per-user one beside state.tsv, because install-linux.sh replaces the install
+# folder wholesale on every run. Never the project folder's .env: a Node or Vite
+# project keeps its own there, and reading it would push an application's
+# secrets into the container.
+dotenv_path() {
+    local root
+    if [ -n "${CODER_ENV_FILE:-}" ]; then printf '%s\n' "$CODER_ENV_FILE"; return 0; fi
+    root="$(cd -P "$SELF_DIR/../.." 2>/dev/null && pwd)" || root=''
+    if [ -n "$root" ] && ! is_installed_root "$SELF_DIR/.." && [ -f "$root/.env.example" ]; then
+        printf '%s\n' "$root/.env"
+    else
+        printf '%s\n' "$STATE_DIR/.env"
+    fi
+}
+
+# posh-codeWrapper.psm1: Get-CoderDotEnv. Sets DOTENV_FILE and DOTENV_LINES, then
+# IMAGE. A missing or unreadable file means "no settings", never an error.
+load_dotenv() {
+    DOTENV_FILE="$(dotenv_path)"
+    DOTENV_LINES=''
+    if [ -f "$DOTENV_FILE" ]; then
+        DOTENV_LINES="$(dotenv_parse "$DOTENV_FILE" 2>/dev/null)" ||
+            { warn "could not read $DOTENV_FILE"; DOTENV_LINES=''; }
+    fi
+    resolve_image
+}
+
+# A setting with container_env's precedence: the .env, then the session, then
+# the default given.
+setting() { # NAME default
+    local v
+    v="$(kv_get "$1" "${DOTENV_LINES:-}")" || v=''
+    if [ -z "$v" ]; then v="${!1-}"; fi
+    printf '%s\n' "${v:-$2}"
+}
+
+# posh-codeWrapper.psm1: Resolve-CoderImage. CODER_IMAGE is the repository,
+# CODER_IMAGE_TAG the tag; a CODER_IMAGE that already carries a tag or digest is
+# taken whole. Sets IMAGE.
+resolve_image() {
+    local repo tag
+    repo="$(setting CODER_IMAGE "$IMAGE_REPO_DEFAULT")"
+    tag="$(setting CODER_IMAGE_TAG "$IMAGE_TAG_DEFAULT")"
+    case "$repo" in
+        *@sha256:*) IMAGE="$repo" ;;
+        *) case "${repo##*/}" in
+               *:*) IMAGE="$repo" ;;
+               *)   IMAGE="$repo:$tag" ;;
+           esac ;;
+    esac
+}
+
+# posh-codeWrapper.psm1: Get-CoderContainerEnv - read its comment for the
+# measured reason behind the order. In short: the .env WINS over the session
+# environment (the reverse of docker-compose), because a stale exported
+# variable is invisible and a file is not. An EMPTY .env entry falls through to
+# the session. Absent means ABSENT: a name nobody set is left out rather than
+# passed as `-e X=`, which would mask the image's own ENV with an empty string.
+container_env() { # prints NAME=value per variable a NEW container gets
+    local name val
+    for name in "${PASS_THROUGH_VARS[@]}"; do
+        val="$(kv_get "$name" "${DOTENV_LINES:-}")" || val=''
+        if [ -z "$val" ]; then val="${!name-}"; fi
+        if [ -n "$val" ]; then printf '%s=%s\n' "$name" "$val"; fi
+    done
+}
+
+# posh-codeWrapper.psm1: Get-CoderAgentHarness. The agent harness level the image
+# was built with, from its coder.harness label; it decides which agent config
+# folders are mounted. 4 (every agent CLI) when the label is missing.
+agent_harness() {
+    local v
+    v="$(docker image inspect --format '{{index .Config.Labels "coder.harness"}}' "$IMAGE" 2>/dev/null)" || v=''
+    case "$v" in
+        1|2|3|4) printf '%s\n' "$v" ;;
+        *) printf '4\n' ;;
+    esac
+}
+
+# posh-codeWrapper.psm1: Get-CoderHealthTimeout. The .env, then the session,
+# then 300 - a ceiling on wait_healthy, not a delay. 300 rather than the old 60
+# because a first boot is dominated by work the entrypoint does before sshd
+# binds; 0 skips the wait.
+health_timeout() {
+    local v
+    v="$(kv_get CODER_HEALTH_TIMEOUT "${DOTENV_LINES:-}")" || v=''
+    if [ -z "$v" ]; then v="${CODER_HEALTH_TIMEOUT-}"; fi
+    case "${v:-300}" in
+        *[!0-9]*) die "CODER_HEALTH_TIMEOUT must be whole seconds, 0 to skip the wait (got '$v')" ;;
+        *) printf '%s\n' "${v:-300}" ;;
+    esac
+}
+
+# posh-codeWrapper.psm1: $script:RetiredProviderVars. The names the CODER_LLM_*
+# settings replaced; a .env that still sets one is told so.
+RETIRED_PROVIDER_VARS=(
+    CODER_PROVIDER GENAI_BASE_URL GENAI_API_KEY
+    OPENAI_API_KEY AZURE_OPENAI_API_KEY AZURE_OPENAI_BASE_URL OLLAMA_BASE_URL
+    OPENCODE_MODEL
+)
+
+# posh-codeWrapper.psm1: Split-CoderList. One trimmed field per line, empty
+# fields kept, so "a,,b" is three slots - positions are what pair the lists.
+llm_split() { # comma-list
+    local f
+    [ -n "$1" ] || return 0
+    printf '%s,' "$1" | while IFS= read -r -d , f; do
+        f="${f#"${f%%[![:space:]]*}"}"
+        printf '%s\n' "${f%"${f##*[![:space:]]}"}"
+    done
+}
+
+# posh-codeWrapper.psm1: Get-CoderProviderGap. Checks that the three CODER_LLM_*
+# lists line up the way the boot-time renderers read them; a slot they would
+# skip is an endpoint that silently never shows up. Prints one
+# problem per line, nothing when the lists are consistent.
+provider_gap() { # container-env-lines
+    local cenv="$1" l i n u seen=' '
+    local names=() urls=() keys=()
+    while IFS= read -r l; do names+=("$l"); done < <(llm_split "$(kv_get CODER_LLM_NAMES "$cenv" || true)")
+    while IFS= read -r l; do urls+=("$l");  done < <(llm_split "$(kv_get CODER_LLM_URLS "$cenv" || true)")
+    while IFS= read -r l; do keys+=("$l");  done < <(llm_split "$(kv_get CODER_LLM_KEYS "$cenv" || true)")
+
+    if [ "${#names[@]}" -eq 0 ]; then
+        echo 'CODER_LLM_NAMES is empty - there is no model provider'
+        return 0
+    fi
+    [ "${#names[@]}" -eq "${#urls[@]}" ] ||
+        echo "CODER_LLM_NAMES has ${#names[@]} entries but CODER_LLM_URLS has ${#urls[@]}"
+    [ "${#keys[@]}" -le "${#names[@]}" ] ||
+        echo "CODER_LLM_KEYS has ${#keys[@]} entries but CODER_LLM_NAMES has ${#names[@]}"
+    for ((i = 0; i < ${#names[@]}; i++)); do
+        n="${names[$i]}" u="${urls[$i]-}"
+        if ! printf '%s' "$n" | grep -Eq '^[a-z0-9][a-z0-9_-]*$'; then
+            echo "slot $((i + 1)): '$n' is not a valid provider name (lowercase letters, digits, - and _)"
+            continue
+        fi
+        case "$seen" in *" $n "*) echo "slot $((i + 1)): '$n' is listed twice"; continue ;; esac
+        seen="$seen$n "
+        if [ -n "$u" ] && ! printf '%s' "$u" | grep -Eq '^https?://[^[:space:]]+$'; then
+            echo "slot $((i + 1)) ($n): '$u' is not an http(s):// URL"
+        fi
+    done
+    return 0
+}
+
+# posh-codeWrapper.psm1: $script:BuildOnlyVars. Settings that only ever applied
+# to a local image build; the published image fixes them.
+BUILD_ONLY_VARS=(CODER_AGENT_HARNESS CODER_HARNESS WITH_BROWSER CODER_UID CODER_GID)
+
+# posh-codeWrapper.psm1: Get-CoderRetiredVars. .env only: a shell that exports
+# OPENAI_API_KEY for some other tool is not a stale coder setting.
+retired_vars() { # dotenv-lines [name...]
+    local lines="$1" v
+    shift
+    if [ $# -eq 0 ]; then set -- "${RETIRED_PROVIDER_VARS[@]}"; fi
+    for v in "$@"; do
+        if [ -n "$(kv_get "$v" "$lines" || true)" ]; then printf '%s\n' "$v"; fi
+    done
+}
+
+# posh-codeWrapper.psm1: Show-CoderProviderGap. Called only before a container
+# is CREATED - the last moment the fix is an edit rather than a `coder clean`.
+show_provider_gap() { # container-env-lines
+    local gap retired buildonly p
+    gap="$(provider_gap "$1")"
+    retired="$(retired_vars "${DOTENV_LINES:-}")"
+    if [ -n "$retired" ]; then
+        warn "$(dotenv_path) still sets $(printf '%s' "$retired" | tr '\n' ' ' | sed 's/ /, /g'), which no longer do anything"
+        note yellow '  Providers are now CODER_LLM_NAMES / CODER_LLM_URLS / CODER_LLM_KEYS and CODER_LLM_MODEL - see .env.example.'
+    fi
+    buildonly="$(retired_vars "${DOTENV_LINES:-}" "${BUILD_ONLY_VARS[@]}")"
+    if [ -n "$buildonly" ]; then
+        note darkgray "  $(dotenv_path) sets $(printf '%s' "$buildonly" | tr '\n' ' ' | sed 's/ $//; s/ /, /g'): build settings, ignored - $IMAGE was built with its own."
+    fi
+    [ -n "$gap" ] || return 0
+    while IFS= read -r p; do warn "$p"; done <<< "$gap"
+    note yellow '  The container will start, but the agents will be missing those endpoints.'
+    note darkgray "  Fix them in $(dotenv_path), then: coder clean; coder start"
+}
+
+# posh-codeWrapper.psm1: Compare-CoderEnvDrift. Pure, over NAME=value blocks.
+# The IMAGE environment matters: `docker run` without -e leaves the image's ENV
+# in force, so a line deleted from .env means a fresh container gets the image
+# default, not nothing.
+#
+# Prints NAME<US>FROM<US>TO per difference. The unit separator (\037) and not a
+# tab because a tab is IFS whitespace: `read` collapses two of them and an
+# empty FROM would silently shift TO into its place.
+compare_env_drift() { # container-lines image-lines wanted-lines
+    local name now was nowset wasset from to secret
+    for name in "${PASS_THROUGH_VARS[@]}"; do
+        nowset=1
+        now="$(kv_get "$name" "$3")" || now="$(kv_get "$name" "$2")" || { now=''; nowset=0; }
+        wasset=1
+        was="$(kv_get "$name" "$1")" || { was=''; wasset=0; }
+        if [ "$nowset" = "$wasset" ] && [ "$now" = "$was" ]; then continue; fi
+
+        # Absent is reported before secret: "(set) -> (changed)" for a variable
+        # the container never had would be a lie.
+        secret=0
+        if [[ $name =~ $SECRET_VAR_RE ]]; then secret=1; fi
+        if   [ "$wasset" = 0 ]; then from='(unset)'
+        elif [ "$secret" = 1 ]; then from='(set)'
+        else from="$was"; fi
+        if   [ "$nowset" = 0 ]; then to='(unset)'
+        elif [ "$secret" = 0 ]; then to="$now"
+        elif [ "$wasset" = 0 ]; then to='(set)'
+        else to='(changed)'; fi
+        printf '%s\037%s\037%s\n' "$name" "$from" "$to"
+    done
+}
+
+# posh-codeWrapper.psm1: Show-CoderEnvDrift. Diagnosis only: recreating means
+# `coder clean`, which takes a session in flight down with it.
+# `{{range}}{{println}}` rather than `{{json}}`: one variable per line needs no
+# JSON parser, which bash does not have.
+show_env_drift() { # container name
+    local cenv ienv drift n f t
+    cenv="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null)" || return 0
+    [ -n "$cenv" ] || return 0
+    ienv="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" 2>/dev/null)" || ienv=''
+    drift="$(compare_env_drift "$cenv" "$ienv" "$(container_env)")"
+    [ -n "$drift" ] || return 0
+
+    warn "$1 was created with settings that no longer match $DOTENV_FILE:"
+    while IFS=$'\037' read -r n f t; do
+        note yellow "    $n: $f -> $t"
+    done <<< "$drift"
+    note darkgray '  A container keeps the environment it was created with. To apply these:'
+    note darkgray '    coder clean; coder start'
+}
+
+# The image a container runs is fixed when it is created; a later `coder pull`
+# changes what IMAGE names, not the container. Says so when the two differ.
+show_image_drift() { # container name
+    local have want
+    have="$(docker inspect --format '{{.Image}}' "$1" 2>/dev/null)" || return 0
+    want="$(docker image inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null)" || return 0
+    [ "$have" != "$want" ] || return 0
+    note yellow "$1 was created from a different image than the local $IMAGE (coder pull, or CODER_IMAGE/CODER_IMAGE_TAG, changed it)."
+    note darkgray '  To move it onto the new image (shared volumes and Vision data stay): coder clean; coder start'
+}
+
+# ---------------------------------------------------------------- identity --
+# SHA-256 as hex on stdin. sha256sum is coreutils and on every Linux this
+# targets; shasum is Perl's, absent from minimal Fedora, and the fallback only
+# so the check script can run on a Mac.
+sha256_hex() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi
+}
+
+# posh-codeWrapper.psm1: Get-CoderKey. Sets KEY_PATH, KEY_HASH, KEY_SAFE,
+# KEY_NAME, KEY_MOUNT, KEY_BASEPORT and KEY_VISION_BASEPORT. The hash is SHA256
+# of the path, 8 hex characters; the name is a Docker-safe leaf plus that hash,
+# so two folders both called 'app' get distinct containers.
+#
+# Two deliberate differences from the psm1. The PHYSICAL path (cd -P), as on
+# the Mac, so a symlinked route to a folder does not give it a second
+# container. And the path is NOT lowercased before hashing: Windows and macOS
+# filesystems are case-insensitive, so there ~/src/App and ~/src/app are one
+# folder and must be one container - on Linux they are two folders, and one
+# hash would hand the second the first one's container, mount and all.
+coder_key() { # [path]
+    local p="${1:-$PWD}" full h8 safe
+    [ -e "$p" ] || die "Project folder not found: $p"
+    [ -d "$p" ] || die "Not a folder: $p"
+    full="$(cd -P "$p" && pwd)" || die "Project folder not found: $p"
+
+    h8="$(printf '%s' "$full" | sha256_hex | cut -c1-8)"
+
+    # Docker requires [a-zA-Z0-9][a-zA-Z0-9_.-]*. Same order as the psm1:
+    # replace, trim dashes and dots, lowercase, cut to 32.
+    safe="$(basename "$full" | LC_ALL=C sed -e 's/[^a-zA-Z0-9_.-]/-/g' -e 's/^[-.]*//' -e 's/[-.]*$//' |
+            LC_ALL=C tr '[:upper:]' '[:lower:]' | cut -c1-32)"
+    if [ -z "$safe" ]; then safe='root'; fi
+    case "$safe" in [a-z0-9]*) ;; *) safe="p$safe" ;; esac
+
+    KEY_PATH="$full"
+    KEY_HASH="$h8"
+    KEY_SAFE="$safe"
+    KEY_NAME="coder-$safe-$h8"
+    KEY_MOUNT="/work/$safe"
+    KEY_BASEPORT=$(( PORT_BASE + (16#$h8 % PORT_SPAN) ))
+    KEY_VISION_BASEPORT=$(( VISION_PORT_BASE + (16#$h8 % VISION_PORT_SPAN) ))
+    KEY_HARNESS_BASEPORT=$(( HARNESS_PORT_BASE + (16#$h8 % HARNESS_PORT_SPAN) ))
+}
+
+# posh-codeWrapper.psm1: Test-CoderPortFree, which binds a TcpListener. bash
+# cannot bind, so this CONNECTS instead: refused means nothing is listening.
+# /dev/tcp is a compile-time bash feature; Debian, Ubuntu, Fedora and Arch all
+# build it in. A bash without it would call every port free.
+port_free() { # port
+    if (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then return 1; fi
+    return 0
+}
+
+# posh-codeWrapper.psm1: Resolve-CoderPort. Reuse the recorded port if it is
+# free or our own container already holds it; otherwise walk the span from the
+# key's base port, skipping every port another project has recorded. The kind
+# picks the range, the base port and the state field.
+resolve_port() { # [ssh|vision|harness]
+    local base="$PORT_BASE" span="$PORT_SPAN" start="$KEY_BASEPORT" field=2 p taken i
+    case "${1:-ssh}" in
+        vision)  base="$VISION_PORT_BASE" span="$VISION_PORT_SPAN" start="$KEY_VISION_BASEPORT" field=7 ;;
+        harness) base="$HARNESS_PORT_BASE" span="$HARNESS_PORT_SPAN" start="$KEY_HARNESS_BASEPORT" field=8 ;;
+    esac
+    p="$(state_get "$KEY_HASH" | cut -f"$field")" || p=''
+    if [ -n "$p" ]; then
+        if port_free "$p" || [ "$(container_status "$KEY_NAME")" = running ]; then
+            printf '%s\n' "$p"; return 0
+        fi
+    fi
+    taken=" $(state_ports "$field" | tr '\n' ' ') "
+    for ((i = 0; i < span; i++)); do
+        p=$(( base + ((start - base + i) % span) ))
+        case "$taken" in *" $p "*) continue ;; esac
+        if port_free "$p"; then printf '%s\n' "$p"; return 0; fi
+    done
+    die "No free port in $base-$((base + span - 1))"
+}
+
+# The Vision port a container was created with. A publish is fixed at
+# creation, so the label outlives a lost or pre-Vision state record.
+container_vision_port() { # name
+    local p
+    p="$(docker inspect --format '{{index .Config.Labels "coder.vision.port"}}' "$1" 2>/dev/null)" || return 0
+    case "$p" in ''|*[!0-9]*) return 0 ;; esac
+    printf '%s\n' "$p"
+}
+
+# posh-codeWrapper.psm1: Get-CoderVisionPort. The state record, else the
+# container's label; nothing for a container created before Vision.
+vision_port() {
+    local p
+    p="$(state_get "$KEY_HASH" | cut -f7)" || p=''
+    if [ -z "$p" ]; then p="$(container_vision_port "$KEY_NAME")"; fi
+    if [ -n "$p" ]; then printf '%s\n' "$p"; fi
+}
+
+# The Harness port a container was created with; the label outlives a lost
+# state record, as with Vision.
+container_harness_port() { # name
+    local p
+    p="$(docker inspect --format '{{index .Config.Labels "coder.harness.port"}}' "$1" 2>/dev/null)" || return 0
+    case "$p" in ''|*[!0-9]*) return 0 ;; esac
+    printf '%s\n' "$p"
+}
+
+harness_port() {
+    local p
+    p="$(state_get "$KEY_HASH" | cut -f8)" || p=''
+    if [ -z "$p" ]; then p="$(container_harness_port "$KEY_NAME")"; fi
+    if [ -n "$p" ]; then printf '%s\n' "$p"; fi
+}
+
+# The URL with the access token, from the coder-harness-web the image starts at boot. cdh web
+# mints a new token on every start, so it is read back each time rather than recorded. An image
+# whose launcher predates `url` runs it in the foreground instead, hence the probe for
+# HARNESS_WEB_PIDFILE first.
+harness_web_url() { # name [tries]
+    local i u rc
+    docker exec "$1" grep -q HARNESS_WEB_PIDFILE /usr/local/bin/coder-harness-web 2>/dev/null || return 2
+    # Exit 3 is "not running": past the first seconds after boot, when the entrypoint may not have
+    # launched it yet, that is an answer rather than a reason to keep polling.
+    for ((i = 0; i < ${2:-30}; i++)); do
+        rc=0
+        u="$(docker exec -u coder "$1" coder-harness-web url 2>/dev/null)" || rc=$?
+        if [ "$rc" = 0 ] && [ -n "$u" ]; then printf '%s\n' "$u"; return 0; fi
+        if [ "$rc" = 3 ] && [ "$i" -ge 6 ]; then return 1; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+show_harness_url() { # port
+    local u rc=0
+    if [ -z "$1" ]; then
+        note darkgray "Harness: $KEY_NAME has no Harness port (created before it was published); coder clean; coder start"
+        return 0
+    fi
+    u="$(harness_web_url "$KEY_NAME")" || rc=$?
+    case "$rc" in
+        0) note green "Harness: $u" ;;
+        2) note green "Harness: http://127.0.0.1:$1 (start it in the container with coder-harness-web)" ;;
+        *) note yellow "Harness: http://127.0.0.1:$1 is not running; in the container: coder-harness-web" ;;
+    esac
+}
+
+# posh-codeWrapper.psm1: Show-CoderVisionUrl.
+show_vision_url() { # port
+    if [ -n "$1" ]; then note green "Vision: http://localhost:$1"; return 0; fi
+    warn "$KEY_NAME was created before Vision was published, so it has no Vision port."
+    note darkgray '  A container keeps the ports it was created with. To recreate it: coder clean; coder start'
+}
+
+# --------------------------------------------------------------------- ssh --
+# posh-codeWrapper.psm1: Get-CoderPublicKey. One improvement: a private key
+# whose .pub went missing is re-derived rather than regenerated, because
+# ssh-keygen would otherwise stop and ask whether to overwrite it.
+coder_public_key() {
+    assert_ssh
+    if [ ! -f "$SSH_KEY.pub" ]; then
+        if [ ! -d "$(dirname "$SSH_KEY")" ]; then
+            mkdir -p "$(dirname "$SSH_KEY")"; chmod 700 "$(dirname "$SSH_KEY")"
+        fi
+        if [ -f "$SSH_KEY" ]; then
+            ssh-keygen -y -f "$SSH_KEY" > "$SSH_KEY.pub" || die "ssh-keygen -y failed ($?)"
+        else
+            note cyan "Generating SSH key $SSH_KEY ..."
+            ssh-keygen -q -t ed25519 -N '' -C coder -f "$SSH_KEY" >/dev/null || die "ssh-keygen failed ($?)"
+        fi
+    fi
+    tr -d '\r\n' < "$SSH_KEY.pub"
+}
+
+# posh-codeWrapper.psm1: Get-CoderSshArgs. Sets SSH_ARGS.
+ssh_args() { # port [notty]
+    SSH_ARGS=(-p "$1" -i "$SSH_KEY"
+              -o StrictHostKeyChecking=accept-new
+              -o "UserKnownHostsFile=$KNOWN_HOSTS"
+              -o ServerAliveInterval=30
+              -L 3000:localhost:3000 -L 5173:localhost:5173)
+    if [ "${2:-}" != notty ]; then SSH_ARGS+=(-t); fi
+    SSH_ARGS+=(coder@127.0.0.1)
+}
+
+# posh-codeWrapper.psm1: Get-CoderExecFlags. Sets EXEC_FLAGS.
+exec_flags() {
+    if [ -t 0 ]; then EXEC_FLAGS=(-i -t); else EXEC_FLAGS=(-i); fi
+}
+
+# posh-codeWrapper.psm1: Get-CoderStatus.
+container_status() { # name
+    local s
+    s="$(docker inspect --format '{{.State.Status}}' "$1" 2>/dev/null)" || { printf 'absent\n'; return 0; }
+    printf '%s\n' "$s"
+}
+
+# posh-codeWrapper.psm1: New-CoderContainer. The same argv, plus two Linux
+# arguments:
+#   --add-host      Docker Desktop defines host.docker.internal and Docker
+#                   Engine does not, so without it .env.example's Ollama URL
+#                   and providers/ollama.json name a host that does not
+#                   resolve. host-gateway needs Engine 20.10 or later.
+#   label=disable   only while SELinux enforces; see selinux_enforcing.
+new_container() { # port public-key isolate(0|1) vision-port harness-port
+    local shots="$HOME/coder-screenshots" v e level
+    if [ ! -d "$shots" ]; then mkdir -p "$shots"; fi
+    local a=(run --detach
+             --name "$KEY_NAME" --hostname "$KEY_SAFE"
+             --label coder.managed=1
+             --label "coder.path=$KEY_PATH"
+             --label "coder.hash=$KEY_HASH"
+             --label "coder.vision.port=$4"
+             --label "coder.harness.port=$5"
+             --publish "127.0.0.1:$1:22"
+             --publish "127.0.0.1:$4:9999"
+             --publish "127.0.0.1:$5:3080"
+             --volume "$KEY_PATH:$KEY_MOUNT"
+             --volume "$shots:/screenshots"
+             --env "CODER_AUTHORIZED_KEYS=$2"
+             --env "CODER_WORKDIR=$KEY_MOUNT"
+             --env "VISION_PUBLIC_PORT=$4"
+             --env "HARNESS_PUBLIC_PORT=$5"
+             --add-host host.docker.internal:host-gateway
+             --shm-size 1g
+             --init
+             --stop-timeout 30
+             --restart unless-stopped)
+    if selinux_enforcing; then a+=(--security-opt label=disable); fi
+    for v in "${SHARED_VOLUMES[@]}"; do a+=(--volume "$v"); done
+    # Created here, as the user: native Docker Engine would create a missing
+    # bind-mount source as root.
+    level="$(agent_harness)"
+    while IFS= read -r v; do
+        mkdir -p "$AGENT_HOME/${v%%:*}"
+        a+=(--volume "$AGENT_HOME/${v%%:*}:${v#*:*:}")
+    done <<< "$(agent_mounts_at "$level")"
+    v="$VISION_MOUNT"
+    mkdir -p "$AGENT_HOME/${v%%:*}/$KEY_NAME"
+    a+=(--volume "$AGENT_HOME/${v%%:*}/$KEY_NAME:${v#*:}")
+
+    # The ONLY moment a container's settings are decided - show_env_drift says
+    # so out loud for every container created before the current .env.
+    while IFS= read -r e; do
+        if [ -n "$e" ]; then a+=(--env "$e"); fi
+    done <<< "$(container_env)"
+
+    if [ "$3" = 1 ]; then a+=(--volume "$KEY_NAME-nodemodules:$KEY_MOUNT/node_modules"); fi
+    a+=("$IMAGE")
+
+    docker "${a[@]}" >/dev/null || die "docker run failed ($?)"
+}
+
+# posh-codeWrapper.psm1: Wait-CoderHealthy, whose comment holds the measurement
+# behind the limit and the reason `unhealthy` ends the wait early.
+wait_healthy() { # name [timeout]
+    local limit start now deadline next h said=0 why=''
+    limit="${2:-$(health_timeout)}"
+    if [ "$limit" = 0 ]; then return 0; fi
+    start=$(date +%s)
+    deadline=$(( start + limit ))
+    next=$(( start + 10 ))
+    while :; do
+        now=$(date +%s)
+        if [ "$now" -ge "$deadline" ]; then break; fi
+        h="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null)" || h=''
+        case "$h" in
+            healthy|none)
+                if [ "$said" = 1 ]; then note darkgray "  healthy after $(( now - start ))s"; fi
+                return 0 ;;
+            unhealthy) why="$1 is reporting unhealthy"; break ;;
+            '')        why="$1 cannot be inspected";   break ;;
+        esac
+        if [ "$now" -ge "$next" ]; then
+            if [ "$said" = 1 ]; then
+                note darkgray "  still starting ($(( now - start ))s of ${limit}s) ..."
+            else
+                note darkgray "  $1 is still starting - a first boot prepares its volumes before sshd listens ..."
+            fi
+            said=1
+            next=$(( now + 30 ))
+        fi
+        sleep 0.7
+    done
+    if [ -z "$why" ]; then why="$1 did not report healthy within ${limit}s"; fi
+    warn "$why; continuing anyway."
+    note darkgray '  What it is doing: coder logs. Deeper checks: coder doctor. A longer wait: CODER_HEALTH_TIMEOUT.'
+    return 1
+}
+
+# ------------------------------------------------------------ auth watcher --
+# posh-codeWrapper.psm1: Start-CoderAuthWatch. pa/pac sign-in opens a browser
+# callback on a port chosen at random; coder-browser writes it to
+# /run/coder/authport, and this forwards it.
+#
+# The Windows forwarders run in HIDDEN WINDOWS, which is a console of their
+# own. Linux, like macOS, has no such thing, so a forwarder here would share
+# the terminal with the interactive session. Two consequences, both handled:
+#   -n              ssh reads /dev/null for stdin, so it cannot compete with
+#                   the session for keystrokes.
+#   LogLevel=ERROR  plus stderr to authwatch.log, so a failed bind is written
+#   2>>log          to a file instead of over the top of a TUI.
+auth_watch_loop() { # name port seconds
+    local name="$1" port="$2" n="${3:-900}" seen=' ' p i=0
+    docker exec "$name" sh -c 'rm -f /run/coder/authport' </dev/null >/dev/null 2>&1 || true
+    while [ "$i" -lt "$n" ]; do
+        p="$(docker exec "$name" sh -c 'cat /run/coder/authport 2>/dev/null' </dev/null 2>/dev/null)" || p=''
+        p="$(printf '%s' "$p" | tr -d '[:space:]')"
+        case "$p" in
+            ''|*[!0-9]*) ;;
+            *)  case "$seen" in
+                    *" $p "*) ;;
+                    *)  seen="$seen$p "
+                        ssh -n -N -p "$port" -i "$SSH_KEY" \
+                            -o StrictHostKeyChecking=accept-new \
+                            -o "UserKnownHostsFile=$KNOWN_HOSTS" \
+                            -o ExitOnForwardFailure=yes \
+                            -o LogLevel=ERROR \
+                            -L "$p:localhost:$p" coder@127.0.0.1 \
+                            </dev/null >/dev/null 2>>"$AUTHWATCH_LOG" &
+                        docker exec "$name" sh -c 'rm -f /run/coder/authport' </dev/null >/dev/null 2>&1 || true
+                        ;;
+                esac ;;
+        esac
+        sleep 1
+        i=$((i + 1))
+    done
+}
+
+# Starts the watcher and sets WATCH_PID. HUP is ignored so a watcher left
+# behind by `coder start` outlives the terminal that started it, which is what
+# the Windows ThreadJob does inside a pwsh session that stays open.
+start_auth_watch() { # name port
+    ensure_state_dir
+    ( trap '' HUP; trap - EXIT; auth_watch_loop "$1" "$2" 900 ) </dev/null >/dev/null 2>>"$AUTHWATCH_LOG" &
+    WATCH_PID=$!
+}
+
+# A detached watcher records its PID so that the next `coder` for the same
+# folder, `coder clean` and killcoder can stop it - the counterpart of the
+# `coder-authwatch-*` job sweep in Stop-Coder. The command line is checked
+# before the kill, because a PID file can outlive its process and the number
+# can be reused by something that is not ours.
+auth_watch_pidfile() { printf '%s\n' "$STATE_DIR/authwatch-$1.pid"; }
+
+# /proc first: ps is procps, which MEASURED absent from both debian:bookworm-
+# slim and fedora:latest, and without it this returned early and no watcher
+# was ever stopped. ps stays as the fallback for a Mac running the checks.
+stop_pid_if_ours() { # pid
+    local cmd
+    case "${1:-}" in ''|*[!0-9]*) return 0 ;; esac
+    if [ -r "/proc/$1/cmdline" ]; then
+        cmd="$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null)" || return 0
+    else
+        cmd="$(ps -o command= -p "$1" 2>/dev/null)" || return 0
+    fi
+    case "$cmd" in *coder*) kill "$1" 2>/dev/null || true ;; esac
+}
+
+stop_auth_watch() { # name
+    local f
+    f="$(auth_watch_pidfile "$1")"
+    [ -f "$f" ] || return 0
+    stop_pid_if_ours "$(cat "$f" 2>/dev/null || true)"
+    rm -f "$f"
+}
+
+stop_all_auth_watches() {
+    local f
+    [ -d "$STATE_DIR" ] || return 0
+    for f in "$STATE_DIR"/authwatch-*.pid; do
+        [ -f "$f" ] || continue
+        stop_pid_if_ours "$(cat "$f" 2>/dev/null || true)"
+        rm -f "$f"
+    done
+}
+
+# ----------------------------------------------------------------- install --
+# posh-codeWrapper.psm1: Test-CoderInstalledRoot.
+is_installed_root() { # dir
+    [ -n "${1:-}" ] || return 1
+    [ -f "$1/$INSTALL_MARKER" ]
+}
+
+# ------------------------------------------------------------------ images --
+# posh-codeWrapper.psm1: Update-CoderImage. Pulls IMAGE, then names every
+# managed container still running an older image - recreating it is what moves
+# it across, and that is the user's call because it ends the session inside.
+coder_pull() {
+    local id rows n img old=''
+    assert_docker
+    load_dotenv
+    note cyan "Pulling $IMAGE ..."
+    pull_image
+    id="$(docker image inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null)" || id=''
+    rows="$(docker ps -a --filter 'label=coder.managed=1' --format '{{.Names}}' 2>/dev/null)" || rows=''
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        img="$(docker inspect --format '{{.Image}}' "$n" 2>/dev/null)" || continue
+        if [ "$img" != "$id" ]; then old="$old $n"; fi
+    done <<< "$rows"
+    if [ -n "$old" ]; then
+        note yellow "On the previous image:$old"
+        note darkgray '  From each one'"'"'s folder, to move it across (shared volumes and Vision data stay): coder clean; coder start'
+    else
+        note green "$IMAGE is current, and so is every coder container"
+    fi
+}
+
+# -------------------------------------------------------------- containers --
+# posh-codeWrapper.psm1: Get-CoderContainer. By label and by image ancestry - the
+# per-project ones, the docker-compose.yml service (labelled coder.compose=1),
+# and any run from the image by hand. Prints id|name|state|status,
+# deduplicated, sorted by name.
+coder_containers() {
+    local seen=' ' f rows row id filters=('label=coder.managed=1' 'label=coder.compose=1')
+    if docker image inspect "$IMAGE" >/dev/null 2>&1; then filters+=("ancestor=$IMAGE"); fi
+    for f in "${filters[@]}"; do
+        rows="$(docker ps --all --no-trunc --filter "$f" --format '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}' 2>/dev/null)" || continue
+        while IFS= read -r row; do
+            [ -n "$row" ] || continue
+            id="${row%%|*}"
+            case "$seen" in *" $id "*) continue ;; esac
+            seen="$seen$id "
+            printf '%s\n' "$row"
+        done <<< "$rows"
+    done | sort -t '|' -k2,2
+}
+
+# The shared half of killcoder and nukecoder: stop (and optionally remove)
+# every coder container, sweep the auth watchers, and optionally forget the
+# host keys. Appends "container|target|action|error" lines to RESULTS.
+#
+# Deliberately `docker stop`, never `docker kill`: every container here runs
+# with --restart unless-stopped, and only an explicit stop sets the flag that
+# defeats that policy. A killed container is back seconds later.
+stop_containers() { # timeout remove(0|1) hosts(0|1) dryrun(0|1)
+    local timeout="$1" remove="$2" hosts="$3" dryrun="$4" containers id name state status verb action problem
+    containers="$(coder_containers)"
+    if [ -z "$containers" ]; then note darkgray 'No coder containers found.'; fi
+
+    while IFS='|' read -r id name state status <&3; do
+        [ -n "$id" ] || continue
+        if [ "$remove" = 1 ]; then verb='Stop and remove'; else verb='Stop'; fi
+        if [ "$dryrun" = 1 ]; then
+            note darkgray "What if: $verb $name [$state]"
+            continue
+        fi
+        action='already stopped'; problem=''
+        if [ "$state" = paused ]; then docker unpause "$id" </dev/null >/dev/null 2>&1 || true; fi
+        case "$state" in
+            running|paused|restarting)
+                note darkgray "  stopping $name"
+                if docker stop -t "$timeout" "$id" </dev/null >/dev/null 2>&1; then
+                    action='stopped'
+                else
+                    action='failed'; problem='docker stop failed'
+                fi ;;
+        esac
+        if [ "$remove" = 1 ] && [ "$action" != failed ]; then
+            # `container rm`, not the macOS twin's `container remove`: that
+            # alias is newer than the CLI distributions package. MEASURED on
+            # Debian 12's docker.io 20.10.24 - "unknown flag: --force", and
+            # nothing removed.
+            if docker container rm --force "$id" </dev/null >/dev/null 2>&1; then
+                action='removed'
+            else
+                action='failed'; problem='docker rm failed'
+            fi
+        fi
+        if [ "$action" = failed ]; then warn "$name: $problem"; fi
+        RESULTS="${RESULTS}container|$name|$action|$problem
+"
+        STOP_SUMMARY="${STOP_SUMMARY}$action
+"
+    done 3<<< "$containers"
+
+    if [ "$dryrun" = 0 ]; then stop_all_auth_watches; fi
+
+    if [ "$hosts" = 1 ]; then
+        if [ -f "$KNOWN_HOSTS" ]; then
+            if [ "$dryrun" = 1 ]; then
+                note darkgray "What if: Delete known_hosts $KNOWN_HOSTS"
+            elif rm -f "$KNOWN_HOSTS"; then
+                note darkgray "  forgot host keys in $KNOWN_HOSTS"
+            else
+                warn "could not remove $KNOWN_HOSTS"
+            fi
+        else
+            note darkgray "  no known_hosts at $KNOWN_HOSTS"
+        fi
+    fi
+}
+
+count_lines() { # text word
+    printf '%s' "$1" | grep -cx "$2" || true
+}
+
+# Lines on stdin, split at `|` or at the separator given, and aligned. column(1)
+# is util-linux on most distributions but moved to bsdextrautils on Debian 11
+# and later, which a minimal install lacks - and on a Mac it is always there.
+# table_awk is the same layout (two spaces between columns) for when it is
+# missing.
+table() { # [separator, default |]
+    local sep="${1:-|}"
+    if command -v column >/dev/null 2>&1; then column -t -s "$sep"; else table_awk "$sep"; fi
+}
+
+table_awk() { # [separator, default |]
+    local sep="${1:-|}"
+    awk -v sep="$sep" -F "$sep" '
+        { row[NR] = $0; if (NF > nf) nf = NF
+          for (i = 1; i <= NF; i++) if (length($i) > w[i]) w[i] = length($i) }
+        END {
+            for (r = 1; r <= NR; r++) {
+                n = split(row[r], f, sep); line = ""
+                for (i = 1; i <= n; i++) line = line (i < n ? sprintf("%-" w[i] "s  ", f[i]) : f[i])
+                sub(/[ ]+$/, "", line); print line
+            }
+        }'
+}
+
+print_results() { # header
+    [ -n "$RESULTS" ] || return 0
+    { printf '%s\n' "$1"; printf '%s' "$RESULTS"; } | table
+}
+
+# posh-codeWrapper.psm1: Stop-Coder, aliased killcoder there too.
+kill_coder() {
+    local timeout=10 remove=0 hosts=0 passthru=0 dryrun=0 o v done_ already failed word tail
+    while [ $# -gt 0 ]; do
+        o="$(norm_opt "${1%%=*}")"
+        case "$o" in
+            h|help|\?) usage_killcoder; return 0 ;;
+            timeoutsec|timeout)
+                v=''
+                case "$1" in *=*) v="${1#*=}" ;; *) [ $# -ge 2 ] || die "$1 needs a value"; v="$2"; shift ;; esac
+                case "$v" in ''|*[!0-9]*) die "$1 takes seconds, 0-300" ;; esac
+                if [ "$v" -gt 300 ]; then die "$1 takes seconds, 0-300"; fi
+                timeout="$v" ;;
+            remove)       remove=1 ;;
+            hosts)        hosts=1 ;;
+            passthru)     passthru=1 ;;
+            whatif|dryrun) dryrun=1 ;;
+            *) die "unknown option '$1' (see killcoder --help)" ;;
+        esac
+        shift
+    done
+
+    if [ "$hosts" = 1 ] && [ "$remove" = 0 ]; then
+        die '--hosts goes with --remove. On its own it would throw away host keys that the containers you just stopped are about to present again.'
+    fi
+
+    assert_docker
+    load_dotenv
+    RESULTS=''; STOP_SUMMARY=''
+    stop_containers "$timeout" "$remove" "$hosts" "$dryrun"
+
+    if [ -n "$STOP_SUMMARY" ]; then
+        done_=$(( $(count_lines "$STOP_SUMMARY" stopped) + $(count_lines "$STOP_SUMMARY" removed) ))
+        already="$(count_lines "$STOP_SUMMARY" 'already stopped')"
+        failed="$(count_lines "$STOP_SUMMARY" failed)"
+        if [ "$remove" = 1 ]; then word='removed'; else word='stopped'; fi
+        tail=''
+        if [ "$failed" -gt 0 ]; then tail=", $failed failed"; fi
+        if [ "$failed" -gt 0 ]; then
+            note yellow "killcoder: $done_ $word, $already already down$tail"
+        else
+            note green "killcoder: $done_ $word, $already already down"
+        fi
+    fi
+    if [ "$passthru" = 1 ]; then print_results 'KIND|TARGET|ACTION|ERROR'; fi
+}
+
+# ------------------------------------------------------------------- nuke --
+# posh-codeWrapper.psm1: the nuke section. The bottom of the teardown ladder:
+# `coder clean` removes one container, `killcoder --remove` every container,
+# and this everything - containers, the named volumes behind them, the images
+# and the host keys. The first two are reversible; this is not, which is why it
+# is the only command here that stops and asks.
+
+# posh-codeWrapper.psm1: Select-CoderVolumeName. Pure, over names on stdin,
+# because matching the WRONG name deletes somebody else's database. Three
+# shapes are ours and nothing else is: the shared volumes, the same volumes
+# with a compose project prefix (<project>_coder-config), and the per-project
+# coder-<folder>-<hash>-nodemodules.
+select_volume_names() {
+    local n bare v prefixed='^.+_(coder-[A-Za-z0-9_.-]+)$' nodemods='^coder-.+-nodemodules$'
+    while read -r n; do
+        [ -n "$n" ] || continue
+        bare="$n"
+        if [[ $n =~ $prefixed ]]; then bare="${BASH_REMATCH[1]}"; fi
+        for v in "${SHARED_VOLUMES[@]}"; do
+            if [ "${v%%:*}" = "$bare" ]; then printf '%s\n' "$n"; continue 2; fi
+        done
+        if [[ $n =~ $nodemods ]]; then printf '%s\n' "$n"; fi
+    done
+}
+
+# posh-codeWrapper.psm1: Get-CoderVolume.
+coder_volumes() {
+    local names
+    names="$(docker volume ls --format '{{.Name}}' 2>/dev/null)" || return 0
+    printf '%s\n' "$names" | select_volume_names
+}
+
+# The repository part of an image reference, the way `docker image ls` prints
+# it: no tag or digest, and no docker.io/ (or docker.io/library/) prefix.
+image_repo() { # reference
+    local r="${1%@*}"
+    case "${r##*/}" in *:*) r="${r%:*}" ;; esac
+    r="${r#docker.io/}"
+    r="${r#library/}"
+    printf '%s\n' "$r"
+}
+
+# posh-codeWrapper.psm1: Get-CoderImage. One line PER TAG, reference|id, for
+# every tag of IMAGE's repository: a pull keeps older tags (cdh-*, sha-*) and
+# leaves the previous `latest` untagged. An untagged leftover has only its id
+# to be removed by.
+coder_images() {
+    local repo rows r t id
+    repo="$(image_repo "$IMAGE")"
+    rows="$(docker image ls --format '{{.Repository}}|{{.Tag}}|{{.ID}}' 2>/dev/null)" || return 0
+    while IFS='|' read -r r t id; do
+        [ "$(image_repo "$r")" = "$repo" ] || continue
+        if [ -n "$t" ] && [ "$t" != '<none>' ]; then
+            printf '%s|%s\n' "$r:$t" "$id"
+        else
+            printf '%s|%s\n' "$id" "$id"
+        fi
+    done <<< "$rows"
+}
+
+lines_count() { # text
+    if [ -z "$1" ]; then printf '0'; else printf '%s\n' "$1" | wc -l | tr -d ' '; fi
+}
+
+# posh-codeWrapper.psm1: Show-CoderNukeWarning. Names every object, and says
+# what SURVIVES: "are you sure?" with no scope is how people learn to type y
+# without reading.
+show_nuke_warning() { # containers volumes images had-hosts(0|1)
+    local id name state status v ref hostnote=''
+    echo >&2
+    note red '  *** WARNING - this is not killcoder. It deletes DATA. ***'
+    echo >&2
+    note yellow "  containers ($(lines_count "$1"))"
+    while IFS='|' read -r id name state status; do
+        if [ -n "$id" ]; then note darkgray "    $name  [$state]"; fi
+    done <<< "$1"
+    note yellow "  volumes ($(lines_count "$2"))"
+    while IFS= read -r v; do
+        if [ -n "$v" ]; then note darkgray "    $v"; fi
+    done <<< "$2"
+    note yellow "  images ($(lines_count "$3"))"
+    while IFS='|' read -r ref id; do
+        if [ -n "$ref" ]; then note darkgray "    $ref"; fi
+    done <<< "$3"
+    note yellow '  host keys'
+    if [ "$4" = 0 ]; then hostnote='  (not present)'; fi
+    note darkgray "    $KNOWN_HOSTS$hostnote"
+    echo >&2
+    note red '  GONE FOR GOOD, and living in those volumes:'
+    note darkgray '    pac and pa auth profiles, and the keyring token cache behind them'
+    note darkgray '    the npm and NuGet caches, and the containers SSH host key'
+    echo >&2
+    note green '  UNTOUCHED:'
+    note darkgray '    your project folders - they are bind mounts, not volumes'
+    note darkgray '    your ~/.ssh, including known_hosts and the id_coder key pair'
+    note darkgray "    ~/.coder - each agent CLI's settings, sign-in and sessions, and each project's Vision data in ~/.coder/vision; delete it by hand to reset them"
+    note darkgray '    state.tsv, so each folder comes back on the port it had'
+    note darkgray '    every Docker container, image and volume this tool does not own'
+    echo >&2
+    note darkgray '  Afterwards: coder (it pulls the image again), and sign in again.'
+    echo >&2
+}
+
+# posh-codeWrapper.psm1: Remove-Coder, aliased nukecoder there too. In order,
+# because Docker refuses to remove a volume a container still references:
+# containers (and host keys) through stop_containers, then volumes, then images.
+nuke_coder() {
+    local timeout=10 force=0 passthru=0 dryrun=0 o v containers volumes images hadhosts=0
+    local approved=0 answer ref id action problem out gone failed
+    while [ $# -gt 0 ]; do
+        o="$(norm_opt "${1%%=*}")"
+        case "$o" in
+            h|help|\?) usage_nukecoder; return 0 ;;
+            timeoutsec|timeout)
+                v=''
+                case "$1" in *=*) v="${1#*=}" ;; *) [ $# -ge 2 ] || die "$1 needs a value"; v="$2"; shift ;; esac
+                case "$v" in ''|*[!0-9]*) die "$1 takes seconds, 0-300" ;; esac
+                if [ "$v" -gt 300 ]; then die "$1 takes seconds, 0-300"; fi
+                timeout="$v" ;;
+            force)         force=1 ;;
+            passthru)      passthru=1 ;;
+            whatif|dryrun) dryrun=1 ;;
+            *) die "unknown option '$1' (see nukecoder --help)" ;;
+        esac
+        shift
+    done
+
+    assert_docker
+    load_dotenv
+    containers="$(coder_containers)"
+    volumes="$(coder_volumes)"
+    images="$(coder_images)"
+    if [ -f "$KNOWN_HOSTS" ]; then hadhosts=1; fi
+
+    if [ -z "$containers" ] && [ -z "$volumes" ] && [ -z "$images" ] && [ "$hadhosts" = 0 ]; then
+        note darkgray 'nukecoder: nothing to remove - no coder containers, volumes, images or host keys.'
+        return 0
+    fi
+
+    show_nuke_warning "$containers" "$volumes" "$images" "$hadhosts"
+
+    # --dry-run approves the run so every step below can report what it would
+    # do; the per-step checks are what make it harmless, not this.
+    if [ "$force" = 1 ] || [ "$dryrun" = 1 ]; then approved=1; fi
+    if [ "$approved" = 0 ]; then
+        # Defaults to NO, so a stray Enter nukes nothing. And no terminal to
+        # ask on is a refusal, never a yes - the worst possible default.
+        if ! (exec </dev/tty) 2>/dev/null; then
+            die 'no interactive terminal to ask for confirmation on. Pass --force to skip the prompt, or --dry-run to see what it would remove.'
+        fi
+        printf 'Remove every coder container, volume, image and host key listed above? [y/N] ' >/dev/tty
+        answer=''
+        read -r answer </dev/tty || answer=''
+        case "$answer" in y|Y|yes|Yes|YES) approved=1 ;; esac
+    fi
+    if [ "$approved" = 0 ]; then
+        note darkgray 'nukecoder: cancelled. Nothing was removed.'
+        return 0
+    fi
+
+    RESULTS=''; STOP_SUMMARY=''
+    stop_containers "$timeout" 1 1 "$dryrun"
+    if [ "$hadhosts" = 1 ]; then
+        if [ -f "$KNOWN_HOSTS" ]; then action='left in place'; else action='removed'; fi
+        RESULTS="${RESULTS}known_hosts|$KNOWN_HOSTS|$action|
+"
+    fi
+
+    while IFS= read -r v <&3; do
+        [ -n "$v" ] || continue
+        if [ "$dryrun" = 1 ]; then note darkgray "What if: Remove volume $v"; continue; fi
+        note darkgray "  removing volume $v"
+        action='removed'; problem=''
+        if ! out="$(docker volume remove "$v" 2>&1 </dev/null)"; then
+            # Almost always "volume is in use" by a container outside this
+            # tool's reach. Reported, never forced.
+            action='failed'; problem="$(printf '%s' "$out" | tr '\n' ' ')"
+            warn "volume $v: $problem"
+        fi
+        RESULTS="${RESULTS}volume|$v|$action|$problem
+"
+    done 3<<< "$volumes"
+
+    while IFS='|' read -r ref id <&3; do
+        [ -n "$ref" ] || continue
+        if [ "$dryrun" = 1 ]; then note darkgray "What if: Remove image $ref"; continue; fi
+        note darkgray "  removing image $ref"
+        action='removed'; problem=''
+        # --force: a tag is removable while a stopped container from a foreign
+        # project still references the image.
+        if ! out="$(docker image remove --force "$ref" 2>&1 </dev/null)"; then
+            action='failed'; problem="$(printf '%s' "$out" | tr '\n' ' ')"
+            warn "image $ref: $problem"
+        fi
+        RESULTS="${RESULTS}image|$ref|$action|$problem
+"
+    done 3<<< "$images"
+
+    if [ "$dryrun" = 0 ]; then
+        gone="$(printf '%s' "$RESULTS" | awk -F '|' '$3 == "removed" || $3 == "stopped"' | wc -l | tr -d ' ')"
+        failed="$(printf '%s' "$RESULTS" | awk -F '|' '$3 == "failed"' | wc -l | tr -d ' ')"
+        if [ "$failed" -gt 0 ]; then
+            note yellow "nukecoder: $gone object(s) removed, $failed failed"
+        else
+            note green "nukecoder: $gone object(s) removed"
+        fi
+        note darkgray '  next: coder (it pulls the image again)'
+    fi
+    if [ "$passthru" = 1 ]; then print_results 'KIND|TARGET|ACTION|ERROR'; fi
+}
+
+# ------------------------------------------------------------------ splash --
+# posh-codeWrapper.psm1: Show-CoderSplash. The Windows module greets on import;
+# a command on PATH has no import, so the greeting is `coder --help` instead,
+# and install-linux.sh prints it at the end. Same wordmark, same gradient
+# (amber at the top to cyan at the bottom), same fallback under 62 columns.
+SPLASH_GRADIENT=(yellow yellow darkyellow red magenta magenta cyan darkcyan)
+
+splash_logo() {
+    cat <<'LOGO'
+ .d8888b.   .d88888b.  8888888b.  8888888888 8888888b.
+d88P  Y88b d88P" "Y88b 888  "Y88b 888        888   Y88b
+888    888 888     888 888    888 888        888    888
+888        888     888 888    888 8888888    888   d88P
+888        888     888 888    888 888        8888888P"
+888    888 888     888 888    888 888        888 T88b
+Y88b  d88P Y88b. .d88P 888  .d88P 888        888  T88b
+ "Y8888P"   "Y88888P"  8888888P"  8888888888 888   T88b
+LOGO
+}
+
+# The getting-started roster, label|text.
+SPLASH_COMMANDS=(
+    "coder|start this folder's container and open a shell in it"
+    'coder pull|fetch the newest image every container starts from'
+    'coder list|every managed container, with its port, Vision URL and project folder'
+    'killcoder|stop every managed container, leaving them on disk'
+    'killcoder --remove|stop and delete them; the shared volumes survive'
+    'nukecoder|delete the volumes and image too - warns, then asks y/n'
+)
+
+show_splash() {
+    local width i=0 line c pad=0 cmd text
+    width="$(tput cols 2>/dev/null)" || width=0
+    case "$width" in ''|*[!0-9]*|0) width=80 ;; esac
+
+    echo
+    if [ "$width" -ge 62 ]; then
+        while IFS= read -r line; do
+            c="${SPLASH_GRADIENT[$(( i % ${#SPLASH_GRADIENT[@]} ))]}"
+            printf '  %s\n' "$(_paint 1 "$c" "$line")"
+            i=$((i + 1))
+        done <<< "$(splash_logo)"
+    else
+        printf '  %s\n' "$(_paint 1 yellow '== C O D E R ==')"
+    fi
+
+    printf '\n  %s\n' "$(_paint 1 darkcyan "P O W E R   P L A T F O R M   D E V   v$CODER_VERSION")"
+    printf '  %s\n' "$(_paint 1 darkcyan "$(printf '%*s' 79 '' | tr ' ' '-')")"
+
+    for line in "${SPLASH_COMMANDS[@]}"; do
+        cmd="${line%%|*}"
+        if [ "${#cmd}" -gt "$pad" ]; then pad="${#cmd}"; fi
+    done
+    for line in "${SPLASH_COMMANDS[@]}"; do
+        cmd="${line%%|*}"; text="${line#*|}"
+        printf '  %s   %s\n' "$(_paint 1 yellow "$(printf "%-${pad}s" "$cmd")")" "$(_paint 1 darkgray "$text")"
+    done
+}
+
+usage_coder() {
+    show_splash
+    cat <<EOF
+
+  coder [options] [command] [args]
+
+  Commands (default: ssh):
+    ssh                open a shell in this folder's container, starting it if needed
+    start | up         start the container without attaching
+    stop | restart     stop or restart it without attaching
+    status | list      this folder's container / every managed container
+    exec '<cmd>'       run one command in a login shell
+    pwsh ['<cmd>']     open PowerShell in the container, or run one command in it
+    logs               tail the container logs
+    forward <port>     add a port forward from another terminal
+    url                reprint the last auth URL
+    vision             open this folder's Vision in the host browser
+    doctor             in-container self-test
+    pull | update      pull the newest image; recreate a container to move it onto it
+    clean              remove this folder's container (shared volumes and Vision data stay)
+
+  Options:
+    --path DIR                project folder to key off (default: current folder)
+    --isolate-node-modules    keep node_modules in a container-local volume,
+                              apart from the one the host builds
+    -h, --help                this text        --version    print the version
+
+  PowerShell spellings work too: -Path, -IsolateNodeModules, -Remove, -WhatIf.
+  exec and pwsh take everything after them verbatim.
+
+  Image: CODER_IMAGE:CODER_IMAGE_TAG (default $IMAGE_REPO_DEFAULT:$IMAGE_TAG_DEFAULT).
+  Settings: $STATE_DIR/.env when installed, a checkout's own .env inside one,
+  or the file CODER_ENV_FILE names. Also: killcoder --help, nukecoder --help.
+
+EOF
+    printf '  %s' "$(_paint 1 cyan 'FIRST TIME HERE? Run ')"
+    printf '%s' "$(_paint 1 onred ' coder ')"
+    printf '%s\n\n' "$(_paint 1 cyan ' in a project folder - it pulls the image and starts your first instance, enjoy!')"
+}
+
+usage_killcoder() {
+    cat <<EOF
+killcoder [--remove [--hosts]] [--timeout N] [--dry-run] [--passthru]
+
+Stops every coder container on the machine, whichever folder created it.
+Named volumes are never touched.
+
+  --remove      remove the containers as well as stopping them
+  --hosts       with --remove: also forget the containers' host keys
+                ($KNOWN_HOSTS)
+  --timeout N   seconds docker waits after SIGTERM before SIGKILL (default 10)
+  --dry-run     list what would be stopped, touch nothing (-WhatIf)
+  --passthru    print a result table
+EOF
+}
+
+usage_nukecoder() {
+    cat <<EOF
+nukecoder [--dry-run] [--force] [--timeout N] [--passthru]
+
+Removes everything coder owns - containers, named volumes, the pulled images
+and host keys - after printing the list and asking. There is no undo: the volumes hold
+pac/pa sign-ins and the npm/NuGet caches. The agent settings and sessions
+in ~/.coder, and each project's Vision data in ~/.coder/vision, are left alone.
+
+  --dry-run     print the list and what would be removed, then stop (-WhatIf)
+  --force       skip the confirmation (needed without a terminal)
+  --timeout N   seconds docker waits after SIGTERM before SIGKILL (default 10)
+  --passthru    print a result table
+EOF
+}
+
+# ---------------------------------------------------------------- dispatch --
+# posh-codeWrapper.psm1: Invoke-Coder. Options are read before the command and,
+# for every command except exec and pwsh, after it too. Those two
+# take the rest verbatim, which is what lets `coder exec ls -la` through.
+coder_main() {
+    local cmd path="$PWD" isolate=0 o v port vport hport pub status rc u
+    local rest=()
+
+    # Leading options, then the command.
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -\?|-h) usage_coder; return 0 ;;
+            -*)
+                o="$(norm_opt "${1%%=*}")"
+                case "$o" in
+                    help) usage_coder; return 0 ;;
+                    version) printf 'coder %s (Linux)\n' "$CODER_VERSION"; return 0 ;;
+                    path)
+                        case "$1" in *=*) path="${1#*=}" ;; *) [ $# -ge 2 ] || die "$1 needs a value"; path="$2"; shift ;; esac ;;
+                    isolatenodemodules) isolate=1 ;;
+                    *) die "unknown option '$1' (see coder --help)" ;;
+                esac ;;
+            *) break ;;
+        esac
+        shift
+    done
+
+    cmd="$(printf '%s' "${1:-ssh}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    if [ $# -gt 0 ]; then shift; fi
+    # `help` is not one of the commands - it is a PowerShell function and a
+    # bash builtin, AGENTS.md has the story - but typing it should not fail.
+    if [ "$cmd" = help ]; then usage_coder; return 0; fi
+    is_command "$cmd" || die "unknown command '$cmd' (see coder --help)"
+
+    case "$cmd" in
+        exec|pwsh)
+            rest=("$@") ;;
+        *)
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    -*)
+                        o="$(norm_opt "${1%%=*}")"
+                        case "$o" in
+                            path)
+                                case "$1" in *=*) path="${1#*=}" ;; *) [ $# -ge 2 ] || die "$1 needs a value"; path="$2"; shift ;; esac ;;
+                            isolatenodemodules) isolate=1 ;;
+                            *) die "unknown option '$1' for coder $cmd (see coder --help)" ;;
+                        esac ;;
+                    *) rest+=("$1") ;;
+                esac
+                shift
+            done ;;
+    esac
+
+    if [ "$cmd" = pull ] || [ "$cmd" = update ]; then coder_pull; return 0; fi
+
+    coder_key "$path"
+
+    case "$cmd" in
+        ''|ssh|start|up)
+            assert_ssh
+            assert_docker
+            port="$(resolve_port)"
+            pub="$(coder_public_key)"
+
+            # Read once and hand it down: new_container turns it into --env,
+            # and the drift check compares against the same values.
+            load_dotenv
+
+            status="$(container_status "$KEY_NAME")"
+            vport='' hport=''
+            case "$status" in
+                running) ;;
+                paused)  docker unpause "$KEY_NAME" >/dev/null || die "docker unpause failed ($?)" ;;
+                absent)  ensure_image
+                         check_image_uid
+                         vport="$(resolve_port vision)"
+                         hport="$(resolve_port harness)"
+                         note cyan "Creating $KEY_NAME on port $port ..."
+                         # Before the container exists: it keeps the
+                         # environment it was born with.
+                         show_provider_gap "$(container_env)"
+                         new_container "$port" "$pub" "$isolate" "$vport" "$hport" ;;
+                *)       docker start "$KEY_NAME" >/dev/null || die "docker start failed ($?) - docker's own message is above" ;;
+            esac
+            # A container just created is correct by construction.
+            if [ "$status" != absent ]; then
+                show_env_drift "$KEY_NAME"
+                show_image_drift "$KEY_NAME"
+                vport="$(vision_port)"
+                hport="$(harness_port)"
+            fi
+
+            state_put "$KEY_HASH" "$port" "$KEY_NAME" "$KEY_MOUNT" "$KEY_PATH" "$vport" "$hport"
+
+            wait_healthy "$KEY_NAME" || true
+            stop_auth_watch "$KEY_NAME"
+            start_auth_watch "$KEY_NAME" "$port"
+
+            if [ "$cmd" = start ] || [ "$cmd" = up ]; then
+                printf '%s\n' "$WATCH_PID" > "$(auth_watch_pidfile "$KEY_NAME")"
+                note green "$KEY_NAME running on 127.0.0.1:$port -> $KEY_MOUNT"
+                show_vision_url "$vport"
+                show_harness_url "$hport"
+                return 0
+            fi
+
+            trap 'stop_pid_if_ours "$WATCH_PID"' EXIT
+            show_vision_url "$vport"
+            show_harness_url "$hport"
+            ssh_args "$port"
+            rc=0
+            ssh "${SSH_ARGS[@]}" 'bash -l' || rc=$?
+            return "$rc" ;;
+
+        forward)
+            assert_ssh
+            if [ "${#rest[@]}" -eq 0 ]; then die 'usage: coder forward <port>'; fi
+            case "${rest[0]}" in ''|*[!0-9]*) die 'usage: coder forward <port>' ;; esac
+            port="$(state_get "$KEY_HASH" | cut -f2)" ||
+                die "No coder container registered for $KEY_PATH. Run 'coder start' first."
+            note cyan "Forwarding localhost:${rest[0]} -> container:${rest[0]} (Ctrl+C to stop)"
+            exec ssh -p "$port" -i "$SSH_KEY" -N \
+                -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" \
+                -o ExitOnForwardFailure=yes -L "${rest[0]}:localhost:${rest[0]}" coder@127.0.0.1 ;;
+
+        url)
+            exec docker exec "$KEY_NAME" sh -c 'cat /run/coder/last-url 2>/dev/null' ;;
+
+        vision)
+            case "$(container_status "$KEY_NAME")" in
+                running) ;;
+                absent)  die "No coder container registered for $KEY_PATH. Run 'coder start' first." ;;
+                *)       die 'Start the container first: coder start' ;;
+            esac
+            vport="$(vision_port)"
+            show_vision_url "$vport"
+            [ -n "$vport" ] || return 1
+            # xdg-open is xdg-utils, which a server or minimal install lacks.
+            command -v xdg-open >/dev/null 2>&1 || die 'xdg-open is not on PATH - install xdg-utils, or open the URL above by hand.'
+            exec xdg-open "http://localhost:$vport" ;;
+
+        exec)
+            exec_flags
+            v=''
+            if [ "${#rest[@]}" -gt 0 ]; then v="${rest[*]}"; fi
+            exec docker exec "${EXEC_FLAGS[@]}" -u coder -w "$KEY_MOUNT" "$KEY_NAME" bash -lc "$v" ;;
+
+        # pwsh goes through the container's `bash -lc` like exec, but its
+        # arguments are NOT shell code, so they are %q-quoted here.
+        # MEASURED: the psm1's "pwsh -NoLogo -Command `"...`"" puts PowerShell
+        # inside bash DOUBLE quotes, and `coder pwsh '$PSVersionTable'` reached
+        # pwsh as an empty expression - bash had expanded the variable first.
+        # The psm1 now quotes the same way, through ConvertTo-CoderBashLiteral.
+        pwsh)
+            exec_flags
+            if [ "${#rest[@]}" -gt 0 ]; then
+                v="pwsh -NoLogo -Command $(printf '%q' "${rest[*]}")"
+            else
+                v='pwsh -NoLogo'
+            fi
+            exec docker exec "${EXEC_FLAGS[@]}" -u coder -w "$KEY_MOUNT" "$KEY_NAME" bash -lc "$v" ;;
+
+        doctor)
+            exec_flags
+            exec docker exec "${EXEC_FLAGS[@]}" -u coder "$KEY_NAME" bash -lc coder-doctor ;;
+
+        stop)
+            docker stop "$KEY_NAME" >/dev/null || die "docker stop failed ($?)"
+            note default "stopped $KEY_NAME" ;;
+
+        restart)
+            docker restart "$KEY_NAME" >/dev/null || die "docker restart failed ($?)"
+            note default "restarted $KEY_NAME" ;;
+
+        logs)
+            exec docker logs --tail 100 -f "$KEY_NAME" ;;
+
+        status)
+            status="$(container_status "$KEY_NAME")"
+            vport="$(vision_port)"
+            hport="$(harness_port)"
+            if [ "$status" = running ] && [ -n "$hport" ] && u="$(harness_web_url "$KEY_NAME" 1)"; then hport="$u"
+            elif [ -n "$hport" ]; then hport="http://127.0.0.1:$hport"; fi
+            printf 'Path       %s\nContainer  %s\nStatus     %s\nMount      %s\nVision     %s\nHarness    %s\n' \
+                "$KEY_PATH" "$KEY_NAME" "$status" "$KEY_MOUNT" "${vport:+http://localhost:}${vport:--}" "${hport:--}"
+            if [ -z "$vport" ] && [ "$status" != absent ]; then show_vision_url ''; fi ;;
+
+        list)
+            local rows n st lb hlb hport rec rest sp pa tab table old=''
+            tab="$(printf '\t')"
+            table="CONTAINER${tab}STATUS${tab}PORT${tab}VISION${tab}HARNESS${tab}PATH"
+            rows="$(docker ps -a --filter 'label=coder.managed=1' --format '{{.Names}}|{{.Status}}|{{.Label "coder.vision.port"}}|{{.Label "coder.harness.port"}}')" ||
+                die 'docker ps failed. Is the Docker daemon running?'
+            while IFS='|' read -r n st lb hlb; do
+                [ -n "$n" ] || continue
+                sp='-' pa='-' vport='' hport=''
+                rec="$( [ -f "$STATE_FILE" ] && awk -F '\t' -v n="$n" '$3 == n { print $2 "|" $7 "|" $8 "|" $5; exit }' "$STATE_FILE" || true)"
+                if [ -n "$rec" ]; then
+                    sp="${rec%%|*}" rest="${rec#*|}"
+                    vport="${rest%%|*}" rest="${rest#*|}"
+                    hport="${rest%%|*}" pa="${rest#*|}"
+                fi
+                if [ -z "$vport" ]; then vport="$lb"; fi
+                if [ -z "$hport" ]; then hport="$hlb"; fi
+                case "$hport" in ''|*[!0-9]*) hport='-' ;; *) hport="http://localhost:$hport" ;; esac
+                case "$vport" in ''|*[!0-9]*) vport='-'; old="$old $n" ;; *) vport="http://localhost:$vport" ;; esac
+                table="$table
+$n$tab$st$tab$sp$tab$vport$tab$hport$tab$pa"
+            done <<< "$rows"
+            printf '%s\n' "$table" | table "$tab"
+            if [ -n "$old" ]; then
+                warn "no Vision port on$old: created before Vision was published."
+                note darkgray '  A container keeps the ports it was created with. To recreate one, from its folder: coder clean; coder start'
+            fi ;;
+
+        clean)
+            docker stop "$KEY_NAME" >/dev/null 2>&1 || true
+            docker container rm --force "$KEY_NAME" >/dev/null 2>&1 || true
+            stop_auth_watch "$KEY_NAME"
+            state_remove "$KEY_HASH"
+            note default "removed $KEY_NAME (shared volumes and Vision data left intact)" ;;
+
+        # Unreachable: is_command rejects anything else first. Kept so a
+        # command added to COMMANDS without an arm here fails loudly.
+        *) die "Command '$cmd' is accepted but not implemented." ;;
+    esac
+}
+
+coder_dispatch() {
+    case "$PROG" in
+        killcoder) kill_coder "$@" ;;
+        nukecoder) nuke_coder "$@" ;;
+        *)         coder_main "$@" ;;
+    esac
+}
+
+# Sourced by install-linux.sh (and by tests) to reach the
+# functions directly; run only when executed. `return` succeeds only in a
+# sourced file, which is the question. NOT the usual
+# [ "${BASH_SOURCE[0]}" = "$0" ]: MEASURED, `bash -c 'source "$0"' coder`
+# makes the two equal, and that comparison then runs main on a source.
+if ! (return 0 2>/dev/null); then
+    coder_dispatch "$@"
+fi

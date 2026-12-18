@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Five properties make PowerShell's default formatter choose a list; these views keep coder list and coder status tables. Wrap, because without it the last column, a project path, is cut with an ellipsis at the console width. -->
+<Configuration>
+  <ViewDefinitions>
+    <View>
+      <Name>Coder.ContainerListing</Name>
+      <ViewSelectedBy>
+        <TypeName>Coder.ContainerListing</TypeName>
+      </ViewSelectedBy>
+      <TableControl>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap/>
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>Container</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Status</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Port</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Vision</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Harness</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Path</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
+      <Name>Coder.ProjectStatus</Name>
+      <ViewSelectedBy>
+        <TypeName>Coder.ProjectStatus</TypeName>
+      </ViewSelectedBy>
+      <TableControl>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap/>
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>Container</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Status</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Mount</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Vision</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Harness</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Path</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+  </ViewDefinitions>
+</Configuration>

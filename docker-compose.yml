@@ -1,0 +1,78 @@
+# Runs the prebuilt CODER image from Docker Hub (docker.io/iflip721/coder); nothing
+# is built here. If that repository is private, log in once with
+#   docker login -u iflip721
+# using a Docker Hub personal access token as the password.
+# Update with `docker compose pull && docker compose up -d`.
+#
+# The image is built with the browser (Chromium/Playwright), the cdh web harness
+# and agent level 4 (every agent CLI), as user coder with uid/gid 1001. Those are
+# fixed at build time, so WITH_BROWSER, CODER_HARNESS, CODER_AGENT_HARNESS and
+# CODER_UID/GID have no effect here.
+services:
+  coder:
+    image: "${CODER_IMAGE:-docker.io/iflip721/coder}:${CODER_IMAGE_TAG:-latest}"
+    container_name: "${CODER_CONTAINER_NAME:-coder}"
+    # killcoder and nukecoder find this container by the label.
+    labels:
+      coder.compose: "1"
+    ports:
+      # Loopback only. Never 0.0.0.0 - that would expose an sshd on every
+      # interface of a managed machine.
+      - "127.0.0.1:${CODER_SSH_PORT:-22022}:22"
+      - "127.0.0.1:${CODER_VISION_PORT:-24022}:9999"
+      - "127.0.0.1:${CODER_HARNESS_PORT:-26022}:3080"
+      - "127.0.0.1:${CODER_APP_PORT:-3000}:3000"
+      - "127.0.0.1:${CODER_VITE_PORT:-5173}:5173"
+    environment:
+      CODER_AUTHORIZED_KEYS: "${CODER_AUTHORIZED_KEYS:-}"
+      CODER_WORKDIR: "${CODER_WORKDIR:-/work/project}"
+      VISION_PUBLIC_PORT: "${CODER_VISION_PORT:-24022}"
+      HARNESS_PUBLIC_PORT: "${CODER_HARNESS_PORT:-26022}"
+      CODER_POSH_THEME: "${CODER_POSH_THEME:-}"
+      CODER_LLM_NAMES: "${CODER_LLM_NAMES:-}"
+      CODER_LLM_URLS: "${CODER_LLM_URLS:-}"
+      CODER_LLM_KEYS: "${CODER_LLM_KEYS:-}"
+      CODER_LLM_MODEL: "${CODER_LLM_MODEL:-}"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-}"
+      NODE_EXTRA_CA_CERTS: "${NODE_EXTRA_CA_CERTS:-}"
+      GIT_PERSONAL_ACCESS_TOKEN: "${GIT_PERSONAL_ACCESS_TOKEN:-}"
+      COPILOT_GITHUB_TOKEN: "${COPILOT_GITHUB_TOKEN:-}"
+      COPILOT_MODEL: "${COPILOT_MODEL:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GOOGLE_GEMINI_BASE_URL: "${GOOGLE_GEMINI_BASE_URL:-}"
+      VISION_DEMO_WORKSPACE: "${VISION_DEMO_WORKSPACE:-}"
+      PA_CLI_USE_SP_AUTH: "${PA_CLI_USE_SP_AUTH:-}"
+      PA_CLI_SP_CLIENT_ID: "${PA_CLI_SP_CLIENT_ID:-}"
+      PA_CLI_SP_CLIENT_SECRET: "${PA_CLI_SP_CLIENT_SECRET:-}"
+      PA_CLI_SP_TENANT_ID: "${PA_CLI_SP_TENANT_ID:-}"
+    volumes:
+      # The image runs as uid 1001. On a Linux host with native Docker Engine the
+      # project folder must be writable by that uid; Docker Desktop maps it.
+      - "${CODER_PROJECT_DIR:-.}:/work/project"
+      - coder-config:/home/coder/.config
+      - coder-secrets:/home/coder/.local/share
+      - coder-npm:/home/coder/.npm
+      - coder-nuget:/home/coder/.nuget
+      - coder-sshkeys:/etc/ssh/keys
+      # Each agent CLI's config on the host, shared with every other CODER
+      # container. The image has all levels, so all are used.
+      - ~/.coder/cdx:/home/coder/.codex
+      - ~/.coder/agents:/home/coder/.agents
+      - ~/.coder/cop:/home/coder/.copilot
+      - ~/.coder/agy:/home/coder/.gemini
+      - ~/.coder/cld:/home/coder/.claude
+      # Vision's data, one folder per container; `coder` uses the same layout.
+      - "~/.coder/vision/${CODER_CONTAINER_NAME:-coder}:/data/vision"
+    shm_size: 1gb
+    init: true
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  coder-config:
+  coder-secrets:
+  coder-npm:
+  coder-nuget:
+  coder-sshkeys:
