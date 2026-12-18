@@ -1079,7 +1079,7 @@ function Start-CoderAuthWatch {
         param($Name,$Port,$Ssh,$Key,$KnownHosts,$TimeoutSec)
         $seen = @{}
         docker exec $Name sh -c 'rm -f /run/coder/authport' 2>$null | Out-Null
-        for ($i = 0; $i -lt $TimeoutSec; $i++) {
+        for ($i = 0; $TimeoutSec -le 0 -or $i -lt $TimeoutSec; $i++) {
             $p = docker exec $Name sh -c 'cat /run/coder/authport 2>/dev/null' 2>$null
             $p = "$p".Trim()
             if ($p -match '^\d+$' -and -not $seen.ContainsKey($p)) {
@@ -1224,7 +1224,10 @@ function Invoke-Coder {
             Save-CoderState $state
 
             Wait-CoderHealthy -Name $key.Name -DotEnv $dotenv | Out-Null
-            $watch = Start-CoderAuthWatch -Name $key.Name -Port $port
+            # pa/pac sign-in can come any time in a session, and the finally below stops this
+            # watcher; a detached start has nothing to stop it, so that one keeps a limit.
+            $watchSec = if ($Command -in @('start','up')) { 900 } else { 0 }
+            $watch = Start-CoderAuthWatch -Name $key.Name -Port $port -TimeoutSec $watchSec
 
             if ($Command -in @('start','up')) {
                 Write-Host "$($key.Name) running on 127.0.0.1:$port -> $($key.Mount)" -ForegroundColor Green

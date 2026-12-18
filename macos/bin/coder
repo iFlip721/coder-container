@@ -843,7 +843,7 @@ wait_healthy() { # name [timeout]
 auth_watch_loop() { # name port seconds
     local name="$1" port="$2" n="${3:-900}" seen=' ' p i=0
     docker exec "$name" sh -c 'rm -f /run/coder/authport' </dev/null >/dev/null 2>&1 || true
-    while [ "$i" -lt "$n" ]; do
+    while [ "$n" -eq 0 ] || [ "$i" -lt "$n" ]; do
         p="$(docker exec "$name" sh -c 'cat /run/coder/authport 2>/dev/null' </dev/null 2>/dev/null)" || p=''
         p="$(printf '%s' "$p" | tr -d '[:space:]')"
         case "$p" in
@@ -870,9 +870,9 @@ auth_watch_loop() { # name port seconds
 # Starts the watcher and sets WATCH_PID. HUP is ignored so a watcher left
 # behind by `coder start` outlives the terminal that started it, which is what
 # the Windows ThreadJob does inside a pwsh session that stays open.
-start_auth_watch() { # name port
+start_auth_watch() { # name port seconds (0 = until stopped)
     ensure_state_dir
-    ( trap '' HUP; trap - EXIT; auth_watch_loop "$1" "$2" 900 ) </dev/null >/dev/null 2>>"$AUTHWATCH_LOG" &
+    ( trap '' HUP; trap - EXIT; auth_watch_loop "$1" "$2" "${3:-900}" ) </dev/null >/dev/null 2>>"$AUTHWATCH_LOG" &
     WATCH_PID=$!
 }
 
@@ -1515,7 +1515,10 @@ coder_main() {
 
             wait_healthy "$KEY_NAME" || true
             stop_auth_watch "$KEY_NAME"
-            start_auth_watch "$KEY_NAME" "$port"
+            # pa/pac sign-in can come any time in a session, and the EXIT trap below stops
+            # this watcher; a detached start has nothing to stop it, so that one keeps a limit.
+            case "$cmd" in start|up) watch_sec=900 ;; *) watch_sec=0 ;; esac
+            start_auth_watch "$KEY_NAME" "$port" "$watch_sec"
 
             if [ "$cmd" = start ] || [ "$cmd" = up ]; then
                 printf '%s\n' "$WATCH_PID" > "$(auth_watch_pidfile "$KEY_NAME")"
