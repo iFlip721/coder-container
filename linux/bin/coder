@@ -78,6 +78,10 @@ SHARED_VOLUMES=(
 # posh-codeWrapper.psm1: $script:AgentMounts, as <folder under AGENT_HOME>:<level>:path.
 # Each agent CLI keeps its own config dir on the host. The level is the lowest
 # agent harness level (the image's coder.harness label) that mounts the entry.
+# cdh is deliberately absent: its .credentials.yaml must be mode 600, and a
+# Docker Desktop bind mount reports 755 whatever chmod says, so cdh web refuses
+# every browser login. It stays in coder-config, which nukecoder keeps unless
+# given --remove-config.
 AGENT_MOUNTS=(
     'cdx:1:/home/coder/.codex'
     'agents:1:/home/coder/.agents'
@@ -102,7 +106,7 @@ agent_mounts_at() { # level
 VISION_MOUNT='vision:/data/vision'
 
 # posh-codeWrapper.psm1: Invoke-Coder's ValidateSet. '' is the bare `coder`.
-COMMANDS=('' ssh start up stop restart pull update status list exec pwsh
+COMMANDS=('' ssh start up stop restart pull update upgrade status list exec pwsh
           logs forward url vision doctor clean)
 
 # ---------------------------------------------------------------- paths --
@@ -620,7 +624,7 @@ show_image_drift() { # container name
     want="$(docker image inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null)" || return 0
     [ "$have" != "$want" ] || return 0
     note yellow "$1 was created from a different image than the local $IMAGE (coder pull, or CODER_IMAGE/CODER_IMAGE_TAG, changed it)."
-    note darkgray '  To move it onto the new image (shared volumes and Vision data stay): coder clean; coder start'
+    note darkgray '  To move it, and every other container, onto the new image (shared volumes and Vision data stay): coder upgrade'
 }
 
 # ---------------------------------------------------------------- identity --
@@ -1024,10 +1028,182 @@ coder_pull() {
     done <<< "$rows"
     if [ -n "$old" ]; then
         note yellow "On the previous image:$old"
-        note darkgray '  From each one'"'"'s folder, to move it across (shared volumes and Vision data stay): coder clean; coder start'
+        note darkgray '  To move them all across (shared volumes and Vision data stay): coder upgrade'
     else
         note green "$IMAGE is current, and so is every coder container"
     fi
+}
+
+# ----------------------------------------------------------------- upgrade --
+# posh-codeWrapper.psm1: the upgrade section. Pull, then recreate every managed
+# container not on the pulled image, from its own folder's settings, on the
+# ports it already had.
+
+# One docker inspect line per container. The path goes last so a '|' in it
+# survives the split. Mount destinations, not names: a bind mount has no Name,
+# and asking for one fails the whole template. The psm1 parses inspect's JSON
+# instead, because PowerShell before 7.3 strips the quotes this template needs.
+UPGRADE_INSPECT_FORMAT='{{.Name}}|{{.State.Status}}|{{.Image}}|{{range .Mounts}}{{.Destination}} {{end}}|{{with index .HostConfig.PortBindings "22/tcp"}}{{(index . 0).HostPort}}{{end}}|{{index .Config.Labels "coder.vision.port"}}|{{index .Config.Labels "coder.harness.port"}}|{{index .Config.Labels "coder.path"}}'
+
+# posh-codeWrapper.psm1: ConvertFrom-CoderUpgradeInspect. Pure, over the inspect
+# lines on stdin. Prints name|state|image|isolate|current|ssh|vision|harness|path,
+# where isolate is whether anything is mounted at .../node_modules - the only
+# record that the container was created with --isolate-node-modules.
+upgrade_rows() { # image-id
+    local n st img mounts sp vp hp path iso cur
+    while IFS='|' read -r n st img mounts sp vp hp path; do
+        [ -n "$n" ] || continue
+        n="${n#/}"
+        iso=0
+        case " $mounts " in *"/node_modules "*) iso=1 ;; esac
+        cur=0
+        if [ -n "$1" ] && [ "$img" = "$1" ]; then cur=1; fi
+        case "$sp" in *[!0-9]*) sp='' ;; esac
+        case "$vp" in *[!0-9]*) vp='' ;; esac
+        case "$hp" in *[!0-9]*) hp='' ;; esac
+        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$n" "$st" "$img" "$iso" "$cur" "$sp" "$vp" "$hp" "$path"
+    done
+}
+
+# posh-codeWrapper.psm1: Get-CoderUpgradeCandidate.
+upgrade_candidates() { # image-id
+    local names=() n
+    while IFS= read -r n; do
+        if [ -n "$n" ]; then names+=("$n"); fi
+    done <<< "$(docker ps -a --filter 'label=coder.managed=1' --format '{{.Names}}' 2>/dev/null)"
+    [ "${#names[@]}" -gt 0 ] || return 0
+    docker inspect --format "$UPGRADE_INSPECT_FORMAT" "${names[@]}" 2>/dev/null | upgrade_rows "$1"
+}
+
+# posh-codeWrapper.psm1: Update-CoderProjectContainer. Run in a subshell, so a
+# die here ends this container's attempt rather than the whole upgrade.
+upgrade_one() { # name state isolate ssh vision harness path public-key
+    local port vport hport
+    coder_key "$7"
+    # The name is derived from the path; if they no longer agree, the container
+    # is not the one this folder would create, so leave it.
+    [ "$KEY_NAME" = "$1" ] || die "$7 now maps to $KEY_NAME, not $1; left as it is"
+
+    stop_auth_watch "$1"
+    docker stop "$1" >/dev/null 2>&1 || true
+    docker container rm --force "$1" >/dev/null || die "docker rm $1 failed"
+
+    port="${4:-$(resolve_port)}"
+    vport="${5:-$(resolve_port vision)}"
+    hport="${6:-$(resolve_port harness)}"
+    note cyan "Recreating $KEY_NAME on port $port ..."
+    new_container "$port" "$8" "$3" "$vport" "$hport"
+    state_put "$KEY_HASH" "$port" "$KEY_NAME" "$KEY_MOUNT" "$KEY_PATH" "$vport" "$hport"
+
+    # Waited for either way: a stopped container is stopped only once its
+    # first boot has finished preparing the volumes.
+    wait_healthy "$KEY_NAME" || true
+    case "$2" in
+        running|paused|restarting)
+            note green "$KEY_NAME running on 127.0.0.1:$port -> $KEY_MOUNT"
+            show_harness_url "$hport" ;;
+        *)
+            docker stop "$KEY_NAME" >/dev/null 2>&1 || true
+            note green "$KEY_NAME recreated, and left stopped as it was" ;;
+    esac
+}
+
+# posh-codeWrapper.psm1: Invoke-CoderUpgrade.
+coder_upgrade() { # all(0|1) force(0|1) dryrun(0|1)
+    local all="$1" force="$2" dryrun="$3" id rows todo='' n st img iso cur sp vp hp path
+    local compose answer pub recreated=0 failed=0 previous='' old count
+    assert_docker
+    load_dotenv
+
+    if [ "$dryrun" = 1 ]; then
+        note darkgray "Dry run: comparing against the local $IMAGE; nothing is pulled."
+    else
+        note cyan "Pulling $IMAGE ..."
+        pull_image
+    fi
+    id="$(docker image inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null)" || id=''
+    if [ -z "$id" ] && [ "$dryrun" = 0 ]; then die "$IMAGE is not on this machine after the pull."; fi
+
+    rows="$(upgrade_candidates "$id")"
+    while IFS='|' read -r n st img iso cur sp vp hp path; do
+        [ -n "$n" ] || continue
+        if [ "$cur" = 1 ] && [ "$all" = 0 ]; then continue; fi
+        if [ -z "$path" ] || [ ! -d "$path" ]; then
+            warn "$n: its project folder ${path:-(no coder.path label)} is gone; left as it is."
+            continue
+        fi
+        todo="$todo$n|$st|$img|$iso|$cur|$sp|$vp|$hp|$path
+"
+    done <<< "$rows"
+
+    compose="$(docker ps -a --filter 'label=coder.compose=1' --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')" || compose=''
+    if [ -n "${compose// /}" ]; then
+        note darkgray "Not recreated here: ${compose% } belongs to docker compose. From its folder: docker compose up -d"
+    fi
+    if [ -z "$todo" ]; then
+        if [ -z "$rows" ]; then note green 'No coder containers yet: coder, in a project folder, creates one on the newest image.'
+        elif [ "$all" = 1 ]; then note green 'No coder container to recreate.'
+        else note green "Every coder container is already on $IMAGE."; fi
+        return 0
+    fi
+
+    count="$(printf '%s' "$todo" | grep -c .)"
+    echo >&2
+    note yellow "  Recreating on $IMAGE - this ends every shell, harness session and process inside:"
+    while IFS='|' read -r n st img iso cur sp vp hp path; do
+        if [ -n "$n" ]; then note darkgray "    $n  [$st]  $path"; fi
+    done <<< "$todo"
+    note darkgray "  Kept: the shared volumes, ~/.coder, Vision data, and each container's ports."
+    echo >&2
+    if [ "$dryrun" = 1 ]; then
+        note darkgray 'Dry run: nothing was recreated.'
+        return 0
+    fi
+
+    if [ "$force" = 0 ]; then
+        # Defaults to NO, as nukecoder does, and no terminal is a refusal.
+        if ! (exec </dev/tty) 2>/dev/null; then
+            die 'no interactive terminal to ask for confirmation on. Pass --force to skip the prompt, or --dry-run to see what it would recreate.'
+        fi
+        printf 'Recreate the %s container(s) listed above? [y/N] ' "$count" >/dev/tty
+        answer=''
+        read -r answer </dev/tty || answer=''
+        case "$answer" in
+            y|Y|yes|Yes|YES) ;;
+            *) note darkgray 'coder upgrade: cancelled. Nothing was recreated.'; return 0 ;;
+        esac
+    fi
+
+    assert_ssh
+    pub="$(coder_public_key)"
+    check_image_uid
+    show_provider_gap "$(container_env)"
+
+    while IFS='|' read -r n st img iso cur sp vp hp path <&3; do
+        [ -n "$n" ] || continue
+        if ( upgrade_one "$n" "$st" "$iso" "$sp" "$vp" "$hp" "$path" "$pub" ); then
+            recreated=$((recreated + 1))
+            if [ -n "$img" ] && [ "$img" != "$id" ]; then previous="$previous$img
+"; fi
+        else
+            failed=$((failed + 1))
+            note darkgray "  To finish $n, from $path: coder start"
+        fi
+    done 3<<< "$todo"
+
+    if [ "$failed" -gt 0 ]; then
+        note yellow "coder upgrade: $recreated recreated on $IMAGE, $failed failed"
+    else
+        note green "coder upgrade: $recreated recreated on $IMAGE"
+    fi
+    while IFS= read -r old; do
+        [ -n "$old" ] || continue
+        if [ -n "$(docker ps -aq --filter "ancestor=$old" 2>/dev/null)" ]; then continue; fi
+        n="${old#sha256:}"
+        note darkgray "  The previous image ${n:0:12} is still on disk. To free the space: docker image rm $old"
+    done <<< "$(printf '%s' "$previous" | sort -u)"
+    if [ "$failed" -gt 0 ]; then return 1; fi
+    return 0
 }
 
 # -------------------------------------------------------------- containers --
@@ -1208,15 +1384,32 @@ kill_coder() {
 # with a compose project prefix (<project>_coder-config), and the per-project
 # coder-<folder>-<hash>-nodemodules.
 select_volume_names() {
-    local n bare v prefixed='^.+_(coder-[A-Za-z0-9_.-]+)$' nodemods='^coder-.+-nodemodules$'
+    local n bare v nodemods='^coder-.+-nodemodules$'
     while read -r n; do
         [ -n "$n" ] || continue
-        bare="$n"
-        if [[ $n =~ $prefixed ]]; then bare="${BASH_REMATCH[1]}"; fi
+        bare="$(volume_base_name "$n")"
         for v in "${SHARED_VOLUMES[@]}"; do
             if [ "${v%%:*}" = "$bare" ]; then printf '%s\n' "$n"; continue 2; fi
         done
         if [[ $n =~ $nodemods ]]; then printf '%s\n' "$n"; fi
+    done
+}
+
+# posh-codeWrapper.psm1: ConvertTo-CoderVolumeBaseName. The name without the
+# <project>_ prefix docker-compose adds.
+volume_base_name() { # name
+    local prefixed='^.+_(coder-[A-Za-z0-9_.-]+)$'
+    if [[ $1 =~ $prefixed ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; else printf '%s\n' "$1"; fi
+}
+
+# The coder-config volumes on stdin (keep), or every other one (drop).
+filter_config_volumes() { # keep|drop
+    local n is
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        is=drop
+        if [ "$(volume_base_name "$n")" = coder-config ]; then is=keep; fi
+        if [ "$is" = "$1" ]; then printf '%s\n' "$n"; fi
     done
 }
 
@@ -1262,7 +1455,7 @@ lines_count() { # text
 # posh-codeWrapper.psm1: Show-CoderNukeWarning. Names every object, and says
 # what SURVIVES: "are you sure?" with no scope is how people learn to type y
 # without reading.
-show_nuke_warning() { # containers volumes images had-hosts(0|1)
+show_nuke_warning() { # containers volumes images had-hosts(0|1) kept
     local id name state status v ref hostnote=''
     echo >&2
     note red '  *** WARNING - this is not killcoder. It deletes DATA. ***'
@@ -1286,8 +1479,16 @@ show_nuke_warning() { # containers volumes images had-hosts(0|1)
     note red '  GONE FOR GOOD, and living in those volumes:'
     note darkgray '    pac and pa auth profiles, and the keyring token cache behind them'
     note darkgray '    the npm and NuGet caches, and the containers SSH host key'
+    if [ -z "$5" ]; then
+        note darkgray '    ~/.config (--remove-config) - the cdh harness profile and credentials, lazygit and termide settings'
+    fi
     echo >&2
     note green '  UNTOUCHED:'
+    while IFS= read -r v; do
+        [ -n "$v" ] || continue
+        note darkgray "    $v - the cdh harness profile and credentials, lazygit and termide settings"
+        note darkgray '      (add --remove-config to delete it too)'
+    done <<< "$5"
     note darkgray '    your project folders - they are bind mounts, not volumes'
     note darkgray '    your ~/.ssh, including known_hosts and the id_coder key pair'
     note darkgray "    ~/.coder - each agent CLI's settings, sign-in and sessions, and each project's Vision data in ~/.coder/vision; delete it by hand to reset them"
@@ -1302,8 +1503,8 @@ show_nuke_warning() { # containers volumes images had-hosts(0|1)
 # because Docker refuses to remove a volume a container still references:
 # containers (and host keys) through stop_containers, then volumes, then images.
 nuke_coder() {
-    local timeout=10 force=0 passthru=0 dryrun=0 o v containers volumes images hadhosts=0
-    local approved=0 answer ref id action problem out gone failed
+    local timeout=10 force=0 passthru=0 dryrun=0 removeconfig=0 o v containers volumes images hadhosts=0
+    local kept='' approved=0 answer ref id action problem out gone failed
     while [ $# -gt 0 ]; do
         o="$(norm_opt "${1%%=*}")"
         case "$o" in
@@ -1314,6 +1515,7 @@ nuke_coder() {
                 case "$v" in ''|*[!0-9]*) die "$1 takes seconds, 0-300" ;; esac
                 if [ "$v" -gt 300 ]; then die "$1 takes seconds, 0-300"; fi
                 timeout="$v" ;;
+            removeconfig)  removeconfig=1 ;;
             force)         force=1 ;;
             passthru)      passthru=1 ;;
             whatif|dryrun) dryrun=1 ;;
@@ -1326,6 +1528,10 @@ nuke_coder() {
     load_dotenv
     containers="$(coder_containers)"
     volumes="$(coder_volumes)"
+    if [ "$removeconfig" = 0 ]; then
+        kept="$(printf '%s\n' "$volumes" | filter_config_volumes keep)"
+        volumes="$(printf '%s\n' "$volumes" | filter_config_volumes drop)"
+    fi
     images="$(coder_images)"
     if [ -f "$KNOWN_HOSTS" ]; then hadhosts=1; fi
 
@@ -1334,7 +1540,7 @@ nuke_coder() {
         return 0
     fi
 
-    show_nuke_warning "$containers" "$volumes" "$images" "$hadhosts"
+    show_nuke_warning "$containers" "$volumes" "$images" "$hadhosts" "$kept"
 
     # --dry-run approves the run so every step below can report what it would
     # do; the per-step checks are what make it harmless, not this.
@@ -1430,10 +1636,12 @@ LOGO
 SPLASH_COMMANDS=(
     "coder|start this folder's container and open a shell in it"
     'coder pull|fetch the newest image every container starts from'
+    'coder upgrade|fetch it and move every container onto it - asks y/n'
     'coder list|every managed container, with its port, Vision URL and project folder'
     'killcoder|stop every managed container, leaving them on disk'
     'killcoder --remove|stop and delete them; the shared volumes survive'
-    'nukecoder|delete the volumes and image too - warns, then asks y/n'
+    'nukecoder|delete the volumes and image too, but keep coder-config (harness profile, settings) - warns, then asks y/n'
+    'nukecoder --remove-config|the same, but remove coder-config'
 )
 
 show_splash() {
@@ -1484,6 +1692,9 @@ usage_coder() {
     vision             open this folder's Vision in the host browser
     doctor             in-container self-test
     pull | update      pull the newest image; recreate a container to move it onto it
+    upgrade            pull the newest image and recreate every container still on an
+                       older one, keeping its ports (asks first). --all recreates them
+                       all, --force skips the prompt, --dry-run lists them and stops
     clean              remove this folder's container (shared volumes and Vision data stay)
 
   Options:
@@ -1523,17 +1734,21 @@ EOF
 
 usage_nukecoder() {
     cat <<EOF
-nukecoder [--dry-run] [--force] [--timeout N] [--passthru]
+nukecoder [--remove-config] [--dry-run] [--force] [--timeout N] [--passthru]
 
 Removes everything coder owns - containers, named volumes, the pulled images
 and host keys - after printing the list and asking. There is no undo: the volumes hold
-pac/pa sign-ins and the npm/NuGet caches. The agent settings and sessions
-in ~/.coder, and each project's Vision data in ~/.coder/vision, are left alone.
+pac/pa sign-ins and the npm/NuGet caches. The coder-config volume (~/.config:
+the cdh harness profile and credentials, lazygit and termide settings) is kept,
+so a brand-new container comes back already set up. The agent settings and
+sessions in ~/.coder, and each project's Vision data in ~/.coder/vision, are
+left alone.
 
-  --dry-run     print the list and what would be removed, then stop (-WhatIf)
-  --force       skip the confirmation (needed without a terminal)
-  --timeout N   seconds docker waits after SIGTERM before SIGKILL (default 10)
-  --passthru    print a result table
+  --remove-config  remove the coder-config volume too (-RemoveConfig)
+  --dry-run        print the list and what would be removed, then stop (-WhatIf)
+  --force          skip the confirmation (needed without a terminal)
+  --timeout N      seconds docker waits after SIGTERM before SIGKILL (default 10)
+  --passthru       print a result table
 EOF
 }
 
@@ -1543,6 +1758,7 @@ EOF
 # take the rest verbatim, which is what lets `coder exec ls -la` through.
 coder_main() {
     local cmd path="$PWD" isolate=0 o v port vport hport pub status rc u
+    local up_all=0 up_force=0 up_dry=0
     local rest=()
 
     # Leading options, then the command.
@@ -1583,6 +1799,9 @@ coder_main() {
                             path)
                                 case "$1" in *=*) path="${1#*=}" ;; *) [ $# -ge 2 ] || die "$1 needs a value"; path="$2"; shift ;; esac ;;
                             isolatenodemodules) isolate=1 ;;
+                            all|force|whatif|dryrun)
+                                [ "$cmd" = upgrade ] || die "unknown option '$1' for coder $cmd (see coder --help)"
+                                case "$o" in all) up_all=1 ;; force) up_force=1 ;; *) up_dry=1 ;; esac ;;
                             *) die "unknown option '$1' for coder $cmd (see coder --help)" ;;
                         esac ;;
                     *) rest+=("$1") ;;
@@ -1592,6 +1811,7 @@ coder_main() {
     esac
 
     if [ "$cmd" = pull ] || [ "$cmd" = update ]; then coder_pull; return 0; fi
+    if [ "$cmd" = upgrade ]; then coder_upgrade "$up_all" "$up_force" "$up_dry"; return; fi
 
     coder_key "$path"
 

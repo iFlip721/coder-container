@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Captured HARs and derived session material contain secrets.
+models/
+
 # OS and editor files
 .DS_Store
 ._*
