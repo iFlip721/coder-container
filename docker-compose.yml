@@ -57,8 +57,9 @@ services:
       - coder-nuget:/home/coder/.nuget
       - coder-sshkeys:/etc/ssh/keys
       # Each agent CLI's config on the host, shared with every other CODER
-      # container. The image has all levels, so all are used.
-      - ~/.coder/cdh:/home/coder/.config/cdh
+      # container. The image has all levels, so all are used. cdh is not one:
+      # its credentials must be mode 600, which a Docker Desktop bind mount
+      # cannot hold, so it stays in coder-config.
       - ~/.coder/cdx:/home/coder/.codex
       - ~/.coder/agents:/home/coder/.agents
       - ~/.coder/cop:/home/coder/.copilot

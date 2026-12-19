@@ -154,8 +154,11 @@ $script:SharedVolumes = [ordered]@{
 # $script:AgentHome, as '<level>:<path>'. The level is the lowest agent
 # harness level (the image's coder.harness label) that mounts the entry.
 # linux/bin/coder and macos/bin/coder keep the same list as AGENT_MOUNTS.
+# cdh is deliberately absent: its .credentials.yaml must be mode 600, and a
+# Docker Desktop bind mount reports 755 whatever chmod says, so cdh web refuses
+# every browser login. It stays in coder-config, which nukecoder keeps unless
+# given -RemoveConfig.
 $script:AgentMounts = [ordered]@{
-    'cdh' = '1:/home/coder/.config/cdh'
     'cdx' = '1:/home/coder/.codex'
     'agents' = '1:/home/coder/.agents'
     'cop' = '2:/home/coder/.copilot'
@@ -666,7 +669,7 @@ function Show-CoderImageDrift {
     if ("$have".Trim() -eq "$want".Trim()) { return }
 
     Write-Host "$Name was created from a different image than the local $Image (coder pull, or CODER_IMAGE/CODER_IMAGE_TAG, changed it)." -ForegroundColor Yellow
-    Write-Host '  To move it onto the new image (shared volumes and Vision data stay): coder clean; coder start' -ForegroundColor DarkGray
+    Write-Host '  To move it, and every other container, onto the new image (shared volumes and Vision data stay): coder upgrade' -ForegroundColor DarkGray
 }
 
 # ---------------------------------------------------------------- identity --
@@ -717,6 +720,15 @@ function Get-CoderKey {
         VisionBasePort = $script:VisionPortBase + [int]([Convert]::ToUInt32($h8,16) % $script:VisionPortSpan)
         HarnessBasePort = $script:HarnessPortBase + [int]([Convert]::ToUInt32($h8,16) % $script:HarnessPortSpan)
     }
+}
+
+function Set-CoderStateRecord {
+    param($State, $Key, [int]$Port, $VisionPort, $HarnessPort)
+    $State.projects | Add-Member -NotePropertyName $Key.Hash -NotePropertyValue ([pscustomobject]@{
+        path = $Key.Path; name = $Key.Name; mount = $Key.Mount
+        sshPort = $Port; visionPort = $VisionPort; harnessPort = $HarnessPort; updated = (Get-Date).ToString('o')
+    }) -Force
+    Save-CoderState $State
 }
 
 function Test-CoderPortFree {
@@ -954,9 +966,209 @@ function Update-CoderImage {
     }
     if ($old) {
         Write-Host "On the previous image: $($old -join ' ')" -ForegroundColor Yellow
-        Write-Host "  From each one's folder, to move it across (shared volumes and Vision data stay): coder clean; coder start" -ForegroundColor DarkGray
+        Write-Host '  To move them all across (shared volumes and Vision data stay): coder upgrade' -ForegroundColor DarkGray
     } else {
         Write-Host "$image is current, and so is every coder container" -ForegroundColor Green
+    }
+}
+
+# ----------------------------------------------------------------- upgrade --
+# `coder upgrade`: pull, then recreate every managed container that is not on
+# the pulled image, from its own folder's settings. The recorded ports are kept,
+# so each folder comes back where it was.
+
+function ConvertFrom-CoderUpgradeInspect {
+    <#
+    .SYNOPSIS
+        Turns `docker inspect` JSON into upgrade candidates.
+    .DESCRIPTION
+        PURE, over the JSON text rather than over docker, so the selection can
+        be tested without a daemon. JSON rather than a --format template like
+        the bash drivers use: the template needs embedded double quotes, which
+        PowerShell before 7.3 strips from a native argument (Get-CoderAgentHarness
+        reads labels as JSON for the same reason).
+
+        Isolate is whether anything is mounted at .../node_modules, the only
+        record that the container was created with -IsolateNodeModules.
+    #>
+    param([string]$Json, [string]$ImageId)
+    if ([string]::IsNullOrWhiteSpace($Json)) { return }
+    $prop = { param($o, $k) if ($o -and $o.PSObject.Properties[$k]) { $o.PSObject.Properties[$k].Value } }
+    $int  = { param($v) if ("$v" -match '^\d+$') { [int]$v } }
+    foreach ($c in @($Json | ConvertFrom-Json)) {
+        $labels = & $prop (& $prop $c 'Config') 'Labels'
+        $ssh    = & $prop (& $prop (& $prop $c 'HostConfig') 'PortBindings') '22/tcp'
+        $mounts = @(& $prop $c 'Mounts' | Where-Object { $_ })
+        $image  = "$(& $prop $c 'Image')"
+        [pscustomobject]@{
+            Name        = "$(& $prop $c 'Name')".TrimStart('/')
+            State       = "$(& $prop (& $prop $c 'State') 'Status')"
+            ImageId     = $image
+            Isolate     = [bool]@($mounts | Where-Object { "$(& $prop $_ 'Destination')" -like '*/node_modules' }).Count
+            Current     = [bool]$ImageId -and $image -eq $ImageId
+            SshPort     = & $int $(if ($ssh) { & $prop @($ssh)[0] 'HostPort' })
+            VisionPort  = & $int (& $prop $labels 'coder.vision.port')
+            HarnessPort = & $int (& $prop $labels 'coder.harness.port')
+            Path        = "$(& $prop $labels 'coder.path')"
+        }
+    }
+}
+
+function Get-CoderUpgradeCandidate {
+    param([string]$ImageId)
+    $names = @(docker ps -a --filter 'label=coder.managed=1' --format '{{.Names}}' 2>$null |
+               Where-Object { $_ })
+    if (-not $names) { return }
+    $json = (docker inspect @names 2>$null) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw "docker inspect $($names -join ' ') failed ($LASTEXITCODE)" }
+    ConvertFrom-CoderUpgradeInspect -Json $json -ImageId $ImageId
+}
+
+function Update-CoderProjectContainer {
+    <#
+    .SYNOPSIS
+        Recreates one managed container on $Image, the way `coder start` would
+        create it, on the ports it already had. Throws on any failure.
+    #>
+    param($Candidate, [string]$Image, $DotEnv, [string]$PublicKey)
+
+    $key = Get-CoderKey -Path $Candidate.Path
+    # The name is derived from the path; if they no longer agree, the
+    # container is not the one this folder would create, so leave it.
+    if ($key.Name -ne $Candidate.Name) {
+        throw "$($Candidate.Path) now maps to $($key.Name), not $($Candidate.Name); left as it is"
+    }
+
+    foreach ($j in @(Get-Job -Name "coder-authwatch-$($key.Name)" -ErrorAction SilentlyContinue)) {
+        Stop-Job $j -ErrorAction SilentlyContinue
+        Remove-Job $j -Force -ErrorAction SilentlyContinue
+    }
+    docker stop $key.Name 2>&1 | Out-Null
+    docker container remove --force $key.Name 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "docker rm $($key.Name) failed ($LASTEXITCODE)" }
+
+    $state = Get-CoderState
+    $port        = if ($Candidate.SshPort)     { $Candidate.SshPort }     else { Resolve-CoderPort -Key $key -State $state }
+    $visionPort  = if ($Candidate.VisionPort)  { $Candidate.VisionPort }  else { Resolve-CoderPort -Key $key -State $state -Kind vision }
+    $harnessPort = if ($Candidate.HarnessPort) { $Candidate.HarnessPort } else { Resolve-CoderPort -Key $key -State $state -Kind harness }
+
+    Write-Host "Recreating $($key.Name) on port $port ..." -ForegroundColor Cyan
+    New-CoderContainer -Key $key -Port $port -VisionPort $visionPort -HarnessPort $harnessPort -PublicKey $PublicKey `
+                       -DotEnv $DotEnv -Image $Image -IsolateNodeModules:$Candidate.Isolate
+    Set-CoderStateRecord -State $state -Key $key -Port $port -VisionPort $visionPort -HarnessPort $harnessPort
+
+    # Waited for either way: a stopped container is stopped only once its
+    # first boot has finished preparing the volumes.
+    Wait-CoderHealthy -Name $key.Name -DotEnv $DotEnv | Out-Null
+    if ($Candidate.State -in @('running','paused','restarting')) {
+        Write-Host "$($key.Name) running on 127.0.0.1:$port -> $($key.Mount)" -ForegroundColor Green
+        Show-CoderHarnessUrl -Name $key.Name -Port $harnessPort
+    } else {
+        docker stop $key.Name 2>&1 | Out-Null
+        Write-Host "$($key.Name) recreated, and left stopped as it was" -ForegroundColor Green
+    }
+}
+
+function Invoke-CoderUpgrade {
+    <#
+    .SYNOPSIS
+        `coder upgrade`: pulls the image, then recreates every managed container
+        still on an older one. Asks first, because recreating ends every
+        session inside.
+    .PARAMETER All
+        Recreate every managed container, current ones included - how a .env
+        change reaches containers that predate it.
+    .PARAMETER Force
+        Skip the confirmation. Required without an interactive host.
+    .PARAMETER DryRun
+        List what would be recreated, against the local image, and stop. Pulls
+        nothing.
+    #>
+    [CmdletBinding()]
+    param([switch]$All, [switch]$Force, [switch]$DryRun)
+
+    Assert-CoderDocker
+    $dotenv = Get-CoderDotEnv
+    $image  = Resolve-CoderImage -DotEnv $dotenv
+
+    if ($DryRun) {
+        Write-Host "Dry run: comparing against the local $image; nothing is pulled." -ForegroundColor DarkGray
+    } else {
+        Write-Host "Pulling $image ..." -ForegroundColor Cyan
+        Invoke-CoderImagePull -Image $image
+    }
+    $id = "$(docker image inspect --format '{{.Id}}' $image 2>$null)".Trim()
+    if (-not $id -and -not $DryRun) { throw "$image is not on this machine after the pull." }
+
+    $candidates = @(Get-CoderUpgradeCandidate -ImageId $id)
+    $wanted     = @($candidates | Where-Object { $All -or -not $_.Current })
+    $missing    = @($wanted | Where-Object { -not $_.Path -or -not (Test-Path -LiteralPath $_.Path -PathType Container) })
+    $todo       = @($wanted | Where-Object { $missing -notcontains $_ })
+
+    $compose = @(docker ps -a --filter 'label=coder.compose=1' --format '{{.Names}}' 2>$null | Where-Object { $_ })
+    if ($compose) {
+        Write-Host "Not recreated here: $($compose -join ' ') belongs to docker compose. From its folder: docker compose up -d" -ForegroundColor DarkGray
+    }
+    foreach ($m in $missing) {
+        Write-Warning "$($m.Name): its project folder $(if ($m.Path) { $m.Path } else { '(no coder.path label)' }) is gone; left as it is."
+    }
+    if (-not $todo) {
+        $what = if (-not $candidates) { 'No coder containers yet: coder, in a project folder, creates one on the newest image.' }
+                elseif ($All) { 'No coder container to recreate.' }
+                else { "Every coder container is already on $image." }
+        Write-Host $what -ForegroundColor Green
+        return
+    }
+
+    Write-Host ''
+    Write-Host "  Recreating on $image - this ends every shell, harness session and process inside:" -ForegroundColor Yellow
+    foreach ($c in $todo) { Write-Host "    $($c.Name)  [$($c.State)]  $($c.Path)" -ForegroundColor DarkGray }
+    Write-Host '  Kept: the shared volumes, ~\.coder, Vision data, and each container''s ports.' -ForegroundColor DarkGray
+    Write-Host ''
+    if ($DryRun) {
+        Write-Host 'Dry run: nothing was recreated.' -ForegroundColor DarkGray
+        return
+    }
+
+    if (-not $Force) {
+        # Defaults to No, for the reason Remove-Coder gives.
+        $choices = [System.Management.Automation.Host.ChoiceDescription[]]@(
+            [System.Management.Automation.Host.ChoiceDescription]::new('&Yes', 'Recreate every container listed above.'),
+            [System.Management.Automation.Host.ChoiceDescription]::new('&No',  'Leave every container as it is.')
+        )
+        try {
+            $yes = 0 -eq $Host.UI.PromptForChoice('coder upgrade', "Recreate the $($todo.Count) container(s) listed above?", $choices, 1)
+        } catch {
+            throw 'coder upgrade needs an interactive host to ask for confirmation. Pass -Force to skip the prompt, or -WhatIf to see what it would recreate.'
+        }
+        if (-not $yes) {
+            Write-Host 'coder upgrade: cancelled. Nothing was recreated.' -ForegroundColor DarkGray
+            return
+        }
+    }
+
+    Assert-CoderSsh
+    $pub = Get-CoderPublicKey
+    Show-CoderProviderGap -ContainerEnv (Get-CoderContainerEnv -DotEnv $dotenv) -DotEnv $dotenv -Image $image
+
+    $done = 0; $failed = @(); $previous = @()
+    foreach ($c in $todo) {
+        try {
+            Update-CoderProjectContainer -Candidate $c -Image $image -DotEnv $dotenv -PublicKey $pub
+            $done++
+            if ($c.ImageId -and $c.ImageId -ne $id) { $previous += $c.ImageId }
+        } catch {
+            $failed += $c
+            Write-Warning "$($c.Name): $($_.Exception.Message)"
+            Write-Host "  To finish it, from $($c.Path): coder start" -ForegroundColor DarkGray
+        }
+    }
+
+    $tail = if ($failed) { ", $($failed.Count) failed" } else { '' }
+    Write-Host "coder upgrade: $done recreated on $image$tail" -ForegroundColor $(if ($failed) { 'Yellow' } else { 'Green' })
+    foreach ($old in @($previous | Select-Object -Unique)) {
+        if (docker ps -aq --filter "ancestor=$old" 2>$null) { continue }
+        Write-Host "  The previous image $($old -replace '^sha256:','' | ForEach-Object { $_.Substring(0, 12) }) is still on disk. To free the space: docker image rm $old" -ForegroundColor DarkGray
     }
 }
 
@@ -1140,6 +1352,9 @@ function Invoke-Coder {
         vision         open this folder's Vision in the host browser
         doctor         in-container self-test
         pull|update    pull the newest image; recreate a container to move it onto it
+        upgrade        pull the newest image and recreate every container still on an
+                       older one, keeping its ports (asks first). -All recreates them
+                       all, -Force skips the prompt, -WhatIf lists them and stops
         clean          remove this project's container (shared volumes and Vision data stay)
     .PARAMETER Rest
         Remaining arguments, passed to the subcommand.
@@ -1161,11 +1376,14 @@ function Invoke-Coder {
     .EXAMPLE
         coder pull
         Fetch the newest image, and name the containers still on the old one.
+    .EXAMPLE
+        coder upgrade
+        Fetch the newest image and move every container onto it, after asking.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Position=0)]
-        [ValidateSet('','ssh','start','up','stop','restart','pull','update','status','list',
+        [ValidateSet('','ssh','start','up','stop','restart','pull','update','upgrade','status','list',
                      'exec','pwsh','logs','forward','url','vision','doctor','clean')]
         [string]$Command = 'ssh',
         [Parameter(Position=1, ValueFromRemainingArguments=$true)][string[]]$Rest,
@@ -1175,6 +1393,21 @@ function Invoke-Coder {
 
     # Not tied to a project folder, so it needs no key.
     if ($Command -in 'pull','update') { Update-CoderImage; return }
+    if ($Command -eq 'upgrade') {
+        # Its switches arrive in -Rest: real parameters on Invoke-Coder would
+        # also capture a -Force meant for `coder pwsh Get-ChildItem -Force`.
+        $u = @{ All = $false; Force = $false; DryRun = $false }
+        foreach ($r in @($Rest)) {
+            switch (("$r" -replace '-','').ToLowerInvariant()) {
+                'all'    { $u.All = $true }
+                'force'  { $u.Force = $true }
+                { $_ -in 'whatif','dryrun' } { $u.DryRun = $true }
+                default  { throw "unknown option '$r' for coder upgrade (it takes -All, -Force and -WhatIf)" }
+            }
+        }
+        Invoke-CoderUpgrade @u
+        return
+    }
 
     $key = Get-CoderKey -Path $Path
 
@@ -1218,11 +1451,7 @@ function Invoke-Coder {
                 $harnessPort = Get-CoderHarnessPort -Key $key -State $state
             }
 
-            $state.projects | Add-Member -NotePropertyName $key.Hash -NotePropertyValue ([pscustomobject]@{
-                path = $key.Path; name = $key.Name; mount = $key.Mount
-                sshPort = $port; visionPort = $visionPort; harnessPort = $harnessPort; updated = (Get-Date).ToString('o')
-            }) -Force
-            Save-CoderState $state
+            Set-CoderStateRecord -State $state -Key $key -Port $port -VisionPort $visionPort -HarnessPort $harnessPort
 
             Wait-CoderHealthy -Name $key.Name -DotEnv $dotenv | Out-Null
             # pa/pac sign-in can come any time in a session, and the finally below stops this
@@ -1611,13 +1840,21 @@ function Select-CoderVolumeName {
         if ([string]::IsNullOrWhiteSpace($n)) { continue }
         $n = "$n".Trim()
 
-        # Compose prefix, stripped before the comparison rather than by
-        # building every <project>_<volume> combination we can imagine.
-        $bare = if ($n -match '^.+_(coder-[A-Za-z0-9_.-]+)$') { $Matches[1] } else { $n }
-
-        if ($shared -contains $bare)              { $n; continue }
-        if ($n -match '^coder-.+-nodemodules$')   { $n }
+        if ($shared -contains (ConvertTo-CoderVolumeBaseName $n)) { $n; continue }
+        if ($n -match '^coder-.+-nodemodules$')                   { $n }
     }
+}
+
+function ConvertTo-CoderVolumeBaseName {
+    <#
+    .SYNOPSIS
+        A volume name without the <project>_ prefix docker-compose adds, so
+        myproj_coder-config and coder-config compare equal. Stripping the
+        prefix beats building every <project>_<volume> combination.
+    #>
+    [CmdletBinding()]
+    param([string]$Name)
+    if ($Name -match '^.+_(coder-[A-Za-z0-9_.-]+)$') { $Matches[1] } else { $Name }
 }
 
 function Get-CoderVolume {
@@ -1684,7 +1921,7 @@ function Show-CoderNukeWarning {
         somebody can actually act on.
     #>
     [CmdletBinding()]
-    param($Container, [string[]]$Volume, $Image, [bool]$HasKnownHosts)
+    param($Container, [string[]]$Volume, $Image, [bool]$HasKnownHosts, [string[]]$Kept = @())
 
     Write-Host ''
     Write-Host '  *** WARNING - this is not killcoder. It deletes DATA. ***' -ForegroundColor Red
@@ -1708,8 +1945,15 @@ function Show-CoderNukeWarning {
     Write-Host '  GONE FOR GOOD, and living in those volumes:' -ForegroundColor Red
     Write-Host '    pac and pa auth profiles, and the keyring token cache behind them' -ForegroundColor DarkGray
     Write-Host '    the npm and NuGet caches, and the containers SSH host key' -ForegroundColor DarkGray
+    if (-not $Kept) {
+        Write-Host '    ~/.config (-RemoveConfig) - the cdh harness profile and credentials, lazygit and termide settings' -ForegroundColor DarkGray
+    }
     Write-Host ''
     Write-Host '  UNTOUCHED:' -ForegroundColor Green
+    foreach ($k in @($Kept)) {
+        Write-Host "    $k - the cdh harness profile and credentials, lazygit and termide settings" -ForegroundColor DarkGray
+        Write-Host '      (add -RemoveConfig to delete it too)' -ForegroundColor DarkGray
+    }
     Write-Host '    your project folders - they are bind mounts, not volumes' -ForegroundColor DarkGray
     Write-Host '    your ~/.ssh, including known_hosts and the id_coder key pair' -ForegroundColor DarkGray
     Write-Host "    ~\.coder - each agent CLI's settings, sign-in and sessions, and each project's Vision data in ~\.coder\vision; delete it by hand to reset them" -ForegroundColor DarkGray
@@ -1724,7 +1968,8 @@ function Remove-Coder {
     <#
     .SYNOPSIS
         Removes everything coder owns - containers, volumes, images and host
-        keys - after asking. Aliased to `nukecoder`.
+        keys - after asking, except coder-config unless -RemoveConfig.
+        Aliased to `nukecoder`.
 
     .DESCRIPTION
         The teardown of last resort, for when the state behind a container is
@@ -1738,7 +1983,8 @@ function Remove-Coder {
 
           1. every coder container, stopped and removed, through Stop-Coder
           2. the known_hosts file beside state.json, through the same call
-          3. the coder-owned named volumes
+          3. the coder-owned named volumes, all but coder-config unless
+             -RemoveConfig
           4. every tag in the image's repository, pulled or left behind
 
         SCOPE, since the name promises more than it does: coder-owned objects
@@ -1761,6 +2007,12 @@ function Remove-Coder {
         Seconds docker waits after SIGTERM before it sends SIGKILL, passed
         through to Stop-Coder.
 
+    .PARAMETER RemoveConfig
+        Remove coder-config (and a compose-made <project>_coder-config) too.
+        Without it that volume, behind /home/coder/.config, is kept: it holds
+        the cdh harness profile and credentials and the lazygit and termide
+        settings, so a brand-new container comes back already set up.
+
     .PARAMETER Force
         Skip the confirmation. Required in a non-interactive host, where there
         is nobody to answer the prompt - and the reason the prompt does not
@@ -1781,6 +2033,12 @@ function Remove-Coder {
         The same list, and stop there. The safe way to see the blast radius.
 
     .EXAMPLE
+        nukecoder -RemoveConfig
+
+        The same, and coder-config goes too: the next container starts with
+        no harness profile or settings.
+
+    .EXAMPLE
         nukecoder -Force
 
         No prompt. For scripts, and for when you have already looked.
@@ -1788,6 +2046,7 @@ function Remove-Coder {
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [ValidateRange(0, 300)][int]$TimeoutSec = 10,
+        [switch]$RemoveConfig,
         [switch]$Force,
         [switch]$PassThru
     )
@@ -1796,7 +2055,11 @@ function Remove-Coder {
 
     $image      = Resolve-CoderImage
     $containers = @(Get-CoderContainer -Image $image)
-    $volumes    = @(Get-CoderVolume)
+    $allVolumes = @(Get-CoderVolume)
+    $kept       = @(if (-not $RemoveConfig) {
+        $allVolumes | Where-Object { (ConvertTo-CoderVolumeBaseName $_) -eq 'coder-config' }
+    })
+    $volumes    = @($allVolumes | Where-Object { $kept -notcontains $_ })
     $images     = @(Get-CoderImage -Image $image)
     $hadHosts   = Test-Path -LiteralPath $script:KnownHosts
 
@@ -1805,7 +2068,7 @@ function Remove-Coder {
         return
     }
 
-    Show-CoderNukeWarning -Container $containers -Volume $volumes -Image $images -HasKnownHosts $hadHosts
+    Show-CoderNukeWarning -Container $containers -Volume $volumes -Image $images -HasKnownHosts $hadHosts -Kept $kept
 
     # -WhatIf approves the run so the ShouldProcess calls below can each report
     # what they would do. They are what makes -WhatIf harmless, not this.
@@ -1946,10 +2209,12 @@ $script:SplashGradient = @('Yellow','Yellow','DarkYellow','Red',
 $script:SplashCommands = @(
     @{ Cmd = 'coder';             Text = "💻 - start this folder's container and open a shell in it" },
     @{ Cmd = 'coder pull';        Text = '💻 - fetch the newest image every container starts from' },
+    @{ Cmd = 'coder upgrade';     Text = '💻 - fetch it and move every container onto it - asks y/n' },
     @{ Cmd = 'coder list';        Text = '💻 - every managed container, with its port and project folder' },
     @{ Cmd = 'killcoder';         Text = '🔪 - stop every managed container, leaving them on disk' },
     @{ Cmd = 'killcoder -Remove'; Text = '🔪 - stop and delete them; the shared volumes survive' },
-    @{ Cmd = 'nukecoder';         Text = '💣 - delete the volumes and image too - warns, then asks y/n' }
+    @{ Cmd = 'nukecoder';         Text = '💣 - delete the volumes and image too, but keep coder-config (harness profile, settings) - warns, then asks y/n' },
+    @{ Cmd = 'nukecoder -RemoveConfig'; Text = '💣 - the same, but remove coder-config' }
 )
 
 # ModuleVersion lives in exactly ONE place, posh-codeWrapper.psd1, and the
