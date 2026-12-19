@@ -80,6 +80,7 @@ SHARED_VOLUMES=(
 # Each agent CLI keeps its own config dir on the host. The level is the lowest
 # agent harness level (the image's coder.harness label) that mounts the entry.
 AGENT_MOUNTS=(
+    'cdh:1:/home/coder/.config/cdh'
     'cdx:1:/home/coder/.codex'
     'agents:1:/home/coder/.agents'
     'cop:2:/home/coder/.copilot'

@@ -155,6 +155,7 @@ $script:SharedVolumes = [ordered]@{
 # harness level (the image's coder.harness label) that mounts the entry.
 # linux/bin/coder and macos/bin/coder keep the same list as AGENT_MOUNTS.
 $script:AgentMounts = [ordered]@{
+    'cdh' = '1:/home/coder/.config/cdh'
     'cdx' = '1:/home/coder/.codex'
     'agents' = '1:/home/coder/.agents'
     'cop' = '2:/home/coder/.copilot'
